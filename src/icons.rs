@@ -18,6 +18,7 @@ impl AssetSource for Icons {
             "up" => "M5 15l7-7 7 7",
             "right" => "M9 5l7 7-7 7",
             "close" => "M6 6l12 12M6 18L18 6",
+            "check" => "M5 12l4.5 4.5L19 7",
             "pin" => "M8 3h8M9 3l-1 8-3 4h14l-3-4-1-8M12 15v6",
             "split" => "M3 4h18v16H3z M12 4v16",
             "copy" => "M9 8h12v13H9z M5 16H3V3h12v2",

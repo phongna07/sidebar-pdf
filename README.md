@@ -8,11 +8,13 @@ Run **dist/Sidebar PDF.exe**. Choose **Open PDFs**, drag files onto the window, 
 
 **Try annotations on a copy first. Ctrl+S replaces the original PDF.** This prototype keeps a temporary backup while writing, then removes it after verification. It does not maintain permanent backups or support undo across a save. Use trusted documents while the PDF engine runs in-process.
 
-### Choose a theme
+### Choose a theme and accent color
 
-Click the gear at the bottom of the sidebar or press **Ctrl+,** to open **Settings**. Under **Theme**, choose **Use system default**, **Light**, or **Dark**. The default follows your system as it changes. Your choice takes effect immediately and is saved in the local workspace. PDF pages and annotation colors stay unchanged.
+Click the gear at the bottom of the sidebar or press **Ctrl+,** to open **Settings**. Under **Theme**, choose **Use system default**, **Light**, or **Dark**. The default follows your system as it changes.
 
-Use the up and down arrows to change the theme and press Enter or Escape to close Settings.
+Under **Accent color**, pick a swatch to change buttons, icons, and selections. Blue is the default. Choose Purple for the original look. Both settings take effect immediately and are saved in the local workspace. PDF pages, annotations, and tab group colors stay unchanged.
+
+Use Up and Down to change the theme, Left and Right to change the accent, and Enter or Escape to close Settings.
 
 ### Organize documents
 

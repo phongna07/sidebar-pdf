@@ -142,6 +142,7 @@ struct Batch {
 #[serde(default)]
 pub struct Session {
     pub theme: crate::theme::Theme,
+    pub accent: crate::theme::Accent,
     pub tabs: Vec<Tab>,
     pub groups: Vec<Group>,
     pub panes: Vec<Id>,
@@ -158,6 +159,7 @@ impl Default for Session {
     fn default() -> Self {
         Self {
             theme: Default::default(),
+            accent: Default::default(),
             tabs: vec![],
             groups: vec![],
             panes: vec![],
@@ -348,7 +350,21 @@ impl Session {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::theme::Theme;
+    use crate::theme::{Accent, Theme};
+    #[test]
+    fn accent_preference() {
+        assert_eq!(Session::default().accent, Accent::Blue);
+        let mut session: Session = serde_json::from_str(r#"{"theme":"Dark"}"#).unwrap();
+        assert_eq!(session.accent, Accent::Blue);
+        for accent in Accent::OPTIONS {
+            session.accent = accent;
+            let restored: Session =
+                serde_json::from_slice(&serde_json::to_vec(&session).unwrap()).unwrap();
+            assert_eq!(restored.accent, accent);
+            assert_eq!(restored.theme, Theme::Dark);
+        }
+    }
+
     #[test]
     fn theme_preference() {
         assert_eq!(Session::default().theme, Theme::System);

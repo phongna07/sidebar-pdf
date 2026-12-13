@@ -17,7 +17,7 @@ use std::{
     sync::Arc,
     time::Duration,
 };
-use theme::{Palette, Theme};
+use theme::{Accent, Palette, Theme};
 use worker::{Event, Job, Key, Store, Worker};
 
 const COLORS: [u32; 6] = [0xffc536, 0xf46066, 0x7255db, 0x288adb, 0x18ad82, 0x30384a];
@@ -35,7 +35,7 @@ enum Close {
 }
 struct Reader {
     state: Session,
-    palette: &'static Palette,
+    palette: Palette,
     settings: bool,
     store: Store,
     worker: Worker,
@@ -119,12 +119,12 @@ impl Reader {
         state.drafts.retain(|_, d| !d.marks.is_empty());
         let recovered = !state.drafts.is_empty();
         cx.observe_window_appearance(window, |s, w, cx| {
-            s.palette = s.state.theme.apply(w);
+            s.palette = s.state.theme.apply(s.state.accent, w);
             cx.notify();
         })
         .detach();
         let mut s = Self {
-            palette: state.theme.apply(window),
+            palette: state.theme.apply(state.accent, window),
             settings: false,
             state,
             store,
@@ -556,10 +556,11 @@ impl Reader {
             }
         }
     }
-    fn set_theme(&mut self, theme: Theme, w: &Window, cx: &mut Context<Self>) {
-        if self.state.theme != theme {
+    fn set_appearance(&mut self, theme: Theme, accent: Accent, w: &Window, cx: &mut Context<Self>) {
+        if self.state.theme != theme || self.state.accent != accent {
             self.state.theme = theme;
-            self.palette = theme.apply(w);
+            self.state.accent = accent;
+            self.palette = theme.apply(accent, w);
             self.persist();
             cx.notify();
         }
@@ -589,7 +590,11 @@ impl Reader {
                 }
                 "up" | "down" => {
                     let next = self.state.theme.step(key == "down");
-                    self.set_theme(next, w, cx);
+                    self.set_appearance(next, self.state.accent, w, cx);
+                }
+                "left" | "right" => {
+                    let next = self.state.accent.step(key == "right");
+                    self.set_appearance(self.state.theme, next, w, cx);
                 }
                 _ => {}
             }

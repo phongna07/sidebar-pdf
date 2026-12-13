@@ -43,7 +43,7 @@ impl Palette {
             .px_4()
             .rounded_lg()
             .bg(rgb(self.primary))
-            .text_color(white())
+            .text_color(rgb(self.on_primary))
             .font_weight(FontWeight::SEMIBOLD)
             .hover(|d| d.bg(rgb(self.primary_hover)))
             .child(title)
@@ -329,14 +329,14 @@ impl Reader {
             .cursor_pointer()
             .bg(rgb(palette.primary))
             .hover(|d| d.bg(rgb(palette.primary_hover)))
-            .child(icon("add", 0xffffff, 18.))
-            .text_color(white())
+            .child(icon("add", palette.on_primary, 18.))
+            .text_color(rgb(palette.on_primary))
             .font_weight(FontWeight::SEMIBOLD)
             .when(!collapsed, |d| {
                 d.child("Open PDFs")
                     .child(space())
                     .px_3()
-                    .child(div().text_size(px(11.)).text_color(white()).child("Ctrl+O"))
+                    .child(div().text_size(px(11.)).child("Ctrl+O"))
             })
             .on_click(cx.listener(|s, _, _, cx| s.pick(cx)));
         if collapsed {
@@ -396,7 +396,7 @@ impl Reader {
                             .bg(rgb(palette.primary))
                             .rounded_md()
                             .justify_center()
-                            .child(icon("library", 0xffffff, 19.)),
+                            .child(icon("library", palette.on_primary, 19.)),
                     )
                     .child(
                         div()
@@ -1020,7 +1020,35 @@ impl Reader {
                             d.child(div().size(px(9.)).rounded_full().bg(rgb(tint)))
                         }),
                 )
-                .on_click(cx.listener(move |s, _, w, cx| s.set_theme(theme, w, cx)))
+                .on_click(
+                    cx.listener(move |s, _, w, cx| s.set_appearance(theme, s.state.accent, w, cx)),
+                )
+        });
+        let swatches = Accent::OPTIONS.map(|accent| {
+            let (name, color) = accent.swatch();
+            let selected = self.state.accent == accent;
+            row()
+                .id(name)
+                .size(px(36.))
+                .justify_center()
+                .rounded_full()
+                .cursor_pointer()
+                .when(selected, |d| d.border_2().border_color(rgb(palette.accent)))
+                .when(!selected, |d| d.hover(|d| d.bg(rgb(palette.hover))))
+                .child(
+                    row()
+                        .size(px(26.))
+                        .rounded_full()
+                        .justify_center()
+                        .bg(rgb(color))
+                        .when(selected, |d| {
+                            d.child(icon("check", palette.on_primary, 19.))
+                        }),
+                )
+                .tooltip(move |_, cx| cx.new(|_| Tip(name.into(), palette.tooltip)).into())
+                .on_click(
+                    cx.listener(move |s, _, w, cx| s.set_appearance(s.state.theme, accent, w, cx)),
+                )
         });
         row()
             .id("settings-cover")
@@ -1065,7 +1093,17 @@ impl Reader {
                             )),
                     )
                     .child(palette.label("THEME").ml_1().mt_3().mb_1())
-                    .children(choices),
+                    .children(choices)
+                    .child(
+                        row()
+                            .mt_3()
+                            .mb_1()
+                            .mx_1()
+                            .child(palette.label("ACCENT COLOR"))
+                            .child(space())
+                            .child(palette.label(self.state.accent.swatch().0)),
+                    )
+                    .child(row().justify_between().children(swatches)),
             )
     }
     fn confirm(&self, cx: &mut Context<Self>) -> Stateful<Div> {

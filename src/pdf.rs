@@ -70,12 +70,26 @@ pub struct Glyph {
     pub a: Pt,
     pub b: Pt,
 }
+/// Where a link leads: a page of the same document, optionally a point on it, or a URI.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Target {
+    Page(usize, Option<Pt>),
+    Uri(String),
+}
+/// A clickable area in page coordinates (0..1, unrotated), like a glyph box.
+#[derive(Clone, Debug)]
+pub struct Link {
+    pub a: Pt,
+    pub b: Pt,
+    pub target: Target,
+}
 pub struct Raster {
     pub data: Vec<u8>,
     pub width: u32,
     pub height: u32,
     pub glyphs: Vec<Glyph>,
     pub notes: Vec<(Pt, String)>,
+    pub links: Vec<Link>,
 }
 
 impl Document<'_> {
@@ -141,7 +155,153 @@ impl Document<'_> {
                 height,
                 glyphs: page.glyphs(true),
                 notes: page.notes(),
+                links: self.links(n, &page),
             })
+        }
+    }
+    /// Link annotations first, then URLs PDFium recognizes in the plain text, so an
+    /// explicit link wins where both cover the same spot.
+    fn links(&self, n: usize, page: &Page) -> Vec<Link> {
+        let api = page.api;
+        let mut links = vec![];
+        let mut pages = std::collections::HashMap::new();
+        let rect = |p: Pt, q: Pt| {
+            (
+                [p[0].min(q[0]), p[1].min(q[1])],
+                [p[0].max(q[0]), p[1].max(q[1])],
+            )
+        };
+        unsafe {
+            let mut start = 0;
+            let mut link: FPDF_LINK = std::ptr::null_mut();
+            while links.len() < 5000 && api.FPDFLink_Enumerate(page.raw, &mut start, &mut link) != 0
+            {
+                let mut r = FS_RECTF {
+                    left: 0.,
+                    right: 0.,
+                    top: 0.,
+                    bottom: 0.,
+                };
+                if link.is_null() || api.FPDFLink_GetAnnotRect(link, &mut r) == 0 {
+                    continue;
+                }
+                let Some(target) = self.target(link, n, page, &mut pages) else {
+                    continue;
+                };
+                let (a, b) = rect(
+                    page.screen(r.left as _, r.top as _),
+                    page.screen(r.right as _, r.bottom as _),
+                );
+                links.push(Link { a, b, target });
+            }
+            let text = api.FPDFText_LoadPage(page.raw);
+            if text.is_null() {
+                return links;
+            }
+            let web = api.FPDFLink_LoadWebLinks(text);
+            if !web.is_null() {
+                for i in 0..api.FPDFLink_CountWebLinks(web).min(2000) {
+                    let len = api.FPDFLink_GetURL(web, i, std::ptr::null_mut(), 0);
+                    if !(2..=8192).contains(&len) {
+                        continue;
+                    }
+                    let mut buf = vec![0u16; len as usize];
+                    let got = api.FPDFLink_GetURL(web, i, buf.as_mut_ptr(), len);
+                    if got < 2 {
+                        continue;
+                    }
+                    let url = String::from_utf16_lossy(&buf[..got as usize - 1]);
+                    for j in 0..api.FPDFLink_CountRects(web, i).min(50) {
+                        let (mut l, mut t, mut r, mut b) = (0., 0., 0., 0.);
+                        if api.FPDFLink_GetRect(web, i, j, &mut l, &mut t, &mut r, &mut b) != 0 {
+                            let (a, b) = rect(page.screen(l, t), page.screen(r, b));
+                            links.push(Link {
+                                a,
+                                b,
+                                target: Target::Uri(url.clone()),
+                            });
+                        }
+                    }
+                }
+                api.FPDFLink_CloseWebLinks(web);
+            }
+            api.FPDFText_ClosePage(text);
+        }
+        links
+    }
+    /// Resolve a link annotation. `pages` caches destination pages opened to place targets.
+    unsafe fn target<'p>(
+        &'p self,
+        link: FPDF_LINK,
+        current: usize,
+        page: &Page,
+        pages: &mut std::collections::HashMap<usize, Option<Page<'p>>>,
+    ) -> Option<Target> {
+        let api = page.api;
+        unsafe {
+            let mut dest = api.FPDFLink_GetDest(self.raw, link);
+            if dest.is_null() {
+                let action = api.FPDFLink_GetAction(link);
+                if action.is_null() {
+                    return None;
+                }
+                // PDFACTION_GOTO and PDFACTION_URI from fpdf_doc.h.
+                match api.FPDFAction_GetType(action) {
+                    1 => dest = api.FPDFAction_GetDest(self.raw, action),
+                    3 => {
+                        let len =
+                            api.FPDFAction_GetURIPath(self.raw, action, std::ptr::null_mut(), 0);
+                        if !(2..=65536).contains(&len) {
+                            return None;
+                        }
+                        let mut buf = vec![0u8; len as usize];
+                        let got = api.FPDFAction_GetURIPath(
+                            self.raw,
+                            action,
+                            buf.as_mut_ptr().cast(),
+                            len,
+                        );
+                        if got != len {
+                            return None;
+                        }
+                        buf.truncate(len as usize - 1);
+                        let uri = String::from_utf8_lossy(&buf).trim().to_owned();
+                        return (!uri.is_empty()).then_some(Target::Uri(uri));
+                    }
+                    _ => return None,
+                }
+            }
+            if dest.is_null() {
+                return None;
+            }
+            let n = usize::try_from(api.FPDFDest_GetDestPageIndex(self.raw, dest)).ok()?;
+            if n >= self.count {
+                return None;
+            }
+            let (mut has_x, mut has_y, mut has_zoom) = (0, 0, 0);
+            let (mut x, mut y, mut zoom) = (0., 0., 0.);
+            let located = api.FPDFDest_GetLocationInPage(
+                dest,
+                &mut has_x,
+                &mut has_y,
+                &mut has_zoom,
+                &mut x,
+                &mut y,
+                &mut zoom,
+            ) != 0
+                && has_y != 0;
+            let at = if !located {
+                None
+            } else if n == current {
+                Some(page.screen(x as _, y as _))
+            } else {
+                pages
+                    .entry(n)
+                    .or_insert_with(|| self.page(n).ok())
+                    .as_ref()
+                    .map(|p| p.screen(x as _, y as _))
+            };
+            Some(Target::Page(n, at))
         }
     }
     fn write_marks(&self, marks: &[Mark]) -> Result<Vec<u8>> {
@@ -547,6 +707,53 @@ mod tests {
                 m.tool
             );
         }
+        // PDFium is initialized once per process, so the link checks share this engine.
+        links(&e)
+    }
+
+    /// Two 200x400 pages: page 1 links to a point on page 2 and to a website, and prints
+    /// a bare URL that PDFium should detect in the text.
+    fn links(e: &Engine) -> Result<()> {
+        let objects = [
+            "<< /Type /Catalog /Pages 2 0 R >>",
+            "<< /Type /Pages /Kids [3 0 R 4 0 R] /Count 2 >>",
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 400] /Annots [5 0 R 6 0 R] \
+             /Contents 7 0 R /Resources << /Font << /F1 8 0 R >> >> >>",
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 400] >>",
+            "<< /Type /Annot /Subtype /Link /Rect [20 300 100 340] /Border [0 0 0] \
+             /Dest [4 0 R /XYZ 0 100 null] >>",
+            "<< /Type /Annot /Subtype /Link /Rect [20 200 100 240] /Border [0 0 0] \
+             /A << /S /URI /URI (https://example.com/a) >> >>",
+            "<< /Length 52 >>\nstream\nBT /F1 10 Tf 20 100 Td (https://example.org/b) Tj ET\nendstream",
+            "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>",
+        ];
+        let mut pdf = String::from("%PDF-1.4\n");
+        let mut offsets = vec![];
+        for (i, o) in objects.iter().enumerate() {
+            offsets.push(pdf.len());
+            pdf += &format!("{} 0 obj\n{o}\nendobj\n", i + 1);
+        }
+        let xref = pdf.len();
+        pdf += &format!("xref\n0 {}\n0000000000 65535 f \n", objects.len() + 1);
+        for o in offsets {
+            pdf += &format!("{o:010} 00000 n \n");
+        }
+        pdf += &format!(
+            "trailer\n<< /Size {} /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF\n",
+            objects.len() + 1
+        );
+        let doc = e.load(pdf.into_bytes())?;
+        let links = doc.render(0, 200, 0)?.links;
+        let near = |a: Pt, b: Pt| (a[0] - b[0]).abs() < 0.01 && (a[1] - b[1]).abs() < 0.01;
+        assert_eq!(links.len(), 3, "{links:?}");
+        let Target::Page(1, Some(at)) = links[0].target else {
+            panic!("{:?}", links[0].target)
+        };
+        assert!(near(at, [0., 0.75]), "{at:?}");
+        assert!(near(links[0].a, [0.1, 0.15]) && near(links[0].b, [0.5, 0.25]));
+        assert_eq!(links[1].target, Target::Uri("https://example.com/a".into()));
+        assert_eq!(links[2].target, Target::Uri("https://example.org/b".into()));
+        assert!(links[2].a[1] > 0.7 && links[2].b[1] < 0.8, "{:?}", links[2]);
         Ok(())
     }
 }

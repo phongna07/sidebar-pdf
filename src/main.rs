@@ -87,6 +87,8 @@ struct Reader {
     /// the thumb the pointer grabbed it, plus a page to measure by while the pages it scrolls
     /// to are still rendering.
     scrollbar: Option<(Id, bool, Pixels, reader::Sheet)>,
+    /// The pane whose link is under the pointer, for the hand cursor.
+    link_hover: Option<Id>,
 }
 impl Reader {
     fn new(mut state: Session, store: Store, window: &mut Window, cx: &mut Context<Self>) -> Self {
@@ -182,6 +184,7 @@ impl Reader {
             search: String::new(),
             scroll_gesture: None,
             scrollbar: None,
+            link_hover: None,
         };
         s.open(initial);
         if recovered {
@@ -417,6 +420,7 @@ impl Reader {
                             size: [r.width as f32, r.height as f32],
                             glyphs: r.glyphs,
                             notes: r.notes,
+                            links: r.links,
                         }),
                     );
                     self.order.push_back(k);

@@ -1,5 +1,8 @@
 use super::*;
-use crate::{model::Position, pdf::Glyph};
+use crate::{
+    model::Position,
+    pdf::{Glyph, Link, Target},
+};
 use std::{ops::Range, rc::Rc};
 use unicode_segmentation::UnicodeSegmentation;
 
@@ -8,8 +11,20 @@ pub struct PageImage {
     pub size: Pt,
     pub glyphs: Vec<Glyph>,
     pub notes: Vec<(Pt, String)>,
+    pub links: Vec<Link>,
 }
 impl PageImage {
+    fn link_at(&self, p: Pt) -> Option<&Link> {
+        // A hair of slack so thin underlined links are still easy to hit.
+        const SLACK: f32 = 0.002;
+        self.links.iter().find(|l| {
+            p[0] >= l.a[0] - SLACK
+                && p[0] <= l.b[0] + SLACK
+                && p[1] >= l.a[1] - SLACK
+                && p[1] <= l.b[1] + SLACK
+        })
+    }
+
     fn nearest(&self, pt: Pt) -> Option<usize> {
         self.glyphs
             .iter()
@@ -235,6 +250,61 @@ impl Sheet {
             window.paint_path(path, rgb(m.color));
         }
     }
+}
+
+/// Normalize a link's URI and refuse anything but web and mail links, so a PDF can't
+/// launch programs or open local files.
+fn web_uri(uri: &str) -> Option<String> {
+    let uri = uri.trim();
+    let lower = uri.to_ascii_lowercase();
+    if ["http://", "https://", "mailto:"]
+        .iter()
+        .any(|s| lower.starts_with(s))
+    {
+        Some(uri.to_owned())
+    } else if lower.starts_with("www.") {
+        Some(format!("https://{uri}"))
+    } else {
+        None
+    }
+    .filter(|u| !u.chars().any(char::is_control))
+}
+
+fn open_uri(uri: &str) -> Result<String, String> {
+    let url = web_uri(uri).ok_or_else(|| format!("Blocked unsupported link: {uri}"))?;
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::UI::{Shell::ShellExecuteW, WindowsAndMessaging::SW_SHOWNORMAL};
+        let wide = |s: &str| s.encode_utf16().chain([0]).collect::<Vec<u16>>();
+        let (verb, file) = (wide("open"), wide(&url));
+        // Both strings are NUL-terminated and outlive the call.
+        let code = unsafe {
+            ShellExecuteW(
+                std::ptr::null_mut(),
+                verb.as_ptr(),
+                file.as_ptr(),
+                std::ptr::null(),
+                std::ptr::null(),
+                SW_SHOWNORMAL,
+            )
+        } as isize;
+        if code <= 32 {
+            return Err(format!("Cannot open {url}"));
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        let opener = if cfg!(target_os = "macos") {
+            "open"
+        } else {
+            "xdg-open"
+        };
+        std::process::Command::new(opener)
+            .arg(&url)
+            .spawn()
+            .map_err(|e| format!("Cannot open {url}: {e}"))?;
+    }
+    Ok(url)
 }
 
 const PAGE_GAP: Pixels = px(16.);
@@ -696,11 +766,75 @@ impl Reader {
             self.sync(cx);
         }
     }
+    /// The link under a window point in pane `id`, with the page it sits on.
+    fn link_at(&self, id: Id, pt: Point<Pixels>) -> Option<(Sheet, Target)> {
+        let area = self.rects.get(&id)?.get();
+        if !area.contains(&pt) {
+            return None;
+        }
+        let sheet = self
+            .sheets(id, area)
+            .into_iter()
+            .find(|s| s.rect.contains(&pt))?;
+        let target = sheet.raster.as_ref()?.link_at(sheet.local(pt))?.target.clone();
+        Some((sheet, target))
+    }
+
+    pub fn hover(&mut self, id: Id, pt: Point<Pixels>) -> bool {
+        let over = (self.tool == Tool::Select && self.drawing.is_none())
+            .then(|| self.link_at(id, pt))
+            .flatten()
+            .is_some();
+        let hover = over.then_some(id);
+        let changed = hover != self.link_hover;
+        self.link_hover = hover;
+        changed
+    }
+
+    fn follow(&mut self, id: Id, sheet: &Sheet, target: Target) {
+        match target {
+            Target::Page(n, at) => {
+                let area = self.rects[&id].get();
+                let Some(&(count, _)) = self.info.get(&self.state.tab(id).path) else {
+                    return;
+                };
+                // Destination pages are assumed to share this page's size, as in `sheets`.
+                let h = sheet.rect.size.height;
+                let pos = &mut self.state.tab_mut(id).pos;
+                pos.page = n.min(count - 1);
+                pos.offset = at.map_or(0., |p| {
+                    let y = rotate(p, pos.rotation)[1];
+                    // Leave a little room above the destination so it doesn't sit flush.
+                    ((h * y - PAGE_GAP) / (h + PAGE_GAP)).max(0.)
+                });
+                pos.normalize_offset(h + PAGE_GAP, area, count);
+                self.status = format!("Page {}", pos.page + 1);
+            }
+            Target::Uri(uri) => {
+                self.status = match open_uri(&uri) {
+                    Ok(url) => format!("Opened {url}"),
+                    Err(e) => e,
+                };
+            }
+        }
+    }
+
     fn finish(&mut self) {
         let Some((id, sheet, m)) = self.drawing.take() else {
             return;
         };
         if m.points.len() < 2 {
+            // A plain click, not a drag: follow a link under it.
+            if m.tool == Tool::Select
+                && self.selection.is_none()
+                && let Some(target) = sheet
+                    .raster
+                    .as_ref()
+                    .and_then(|r| r.link_at(m.points[0]))
+                    .map(|l| l.target.clone())
+            {
+                self.follow(id, &sheet, target);
+            }
             return;
         }
         let tool = m.tool;
@@ -757,6 +891,12 @@ impl Reader {
                         .any(|r| r.glyphs.iter().any(Glyph::selectable)),
                 |d| d.cursor_text(),
             )
+            .when(self.link_hover == Some(id), |d| d.cursor_pointer())
+            .on_mouse_move(cx.listener(move |this, e: &MouseMoveEvent, _, cx| {
+                if this.hover(id, e.position) {
+                    cx.notify();
+                }
+            }))
             .size_full()
             .min_w_0()
             .overflow_hidden()
@@ -934,6 +1074,17 @@ mod tests {
         Tool, bars, point, px, rotate, size,
     };
     #[test]
+    fn only_web_links_open() {
+        use super::web_uri;
+        assert_eq!(web_uri(" https://a.b/c ").as_deref(), Some("https://a.b/c"));
+        assert_eq!(web_uri("www.a.b").as_deref(), Some("https://www.a.b"));
+        assert_eq!(web_uri("MAILTO:x@y.z").as_deref(), Some("MAILTO:x@y.z"));
+        assert_eq!(web_uri("file:///C:/Windows/notepad.exe"), None);
+        assert_eq!(web_uri("javascript:alert(1)"), None);
+        assert_eq!(web_uri("http://a\nb"), None);
+    }
+
+    #[test]
     fn pinch_keeps_the_point_under_the_cursor_and_reverses() {
         let area = Bounds::new(point(px(100.), px(50.)), size(px(836.), px(632.)));
         let mut page = Sheet {
@@ -1063,6 +1214,7 @@ mod tests {
             size: [2., 2.],
             glyphs,
             notes: vec![],
+            links: vec![],
         }
     }
     fn drag(tool: Tool, points: Vec<Pt>) -> Mark {

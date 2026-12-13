@@ -123,13 +123,15 @@ pub struct Sheet {
     pub page: usize,
     pub rect: Bounds<Pixels>,
     pub rotation: u8,
-    pub raster: Rc<PageImage>,
+    /// None while the page is still rendering: it keeps its place as a placeholder.
+    pub raster: Option<Rc<PageImage>>,
 }
 impl Sheet {
     fn click_selection(&self, mark: &Mark, clicks: usize) -> Option<(String, Vec<Mark>)> {
+        let raster = self.raster.as_deref()?;
         let p = mark.points[0];
-        let index = self.raster.nearest(p)?;
-        let glyph = &self.raster.glyphs[index];
+        let index = raster.nearest(p)?;
+        let glyph = &raster.glyphs[index];
         // Allow small gaps between letters, but never snap a blank margin to distant text.
         let closest = [
             p[0].clamp(glyph.a[0], glyph.b[0]),
@@ -138,13 +140,13 @@ impl Sheet {
         if (self.pos(p) - self.pos(closest)).magnitude() > 4. {
             return None;
         }
-        let line = self.raster.line_at(index);
+        let line = raster.line_at(index);
         let range = if clicks == 2 {
-            self.raster.word_at(index, line)
+            raster.word_at(index, line)
         } else {
             line
         };
-        Some(self.raster.text_marks(mark, range))
+        Some(raster.text_marks(mark, range))
     }
 
     fn pos(&self, pt: Pt) -> Point<Pixels> {
@@ -536,19 +538,33 @@ impl Reader {
     pub fn sheets(&self, id: Id, area: Bounds<Pixels>) -> Vec<Sheet> {
         let t = self.state.tab(id);
         let pos = t.pos;
+        let count = self.info.get(&t.path).map_or(0, |&(count, _)| count);
         let mut sheets = vec![];
         let mut y = area.origin.y + PAGE_GAP;
         for n in pos.page..pos.page + 3 {
             let key = self.key(id, n);
-            let Some(data) = self.cache.get(&key).or_else(|| {
+            let data = self.cache.get(&key).or_else(|| {
                 self.cache.get(&Key {
                     width: if key.width == 1440 { 2200 } else { 1440 },
                     ..key.clone()
                 })
-            }) else {
-                break;
+            });
+            // A page still rendering borrows the shape of the nearest rendered page, so the
+            // pages around it stay in place while it loads.
+            let shape = match data {
+                Some(data) => data.size,
+                None if n < count => match self
+                    .cache
+                    .iter()
+                    .filter(|(k, _)| k.path == key.path && k.rotation == key.rotation)
+                    .min_by_key(|(k, _)| k.page.abs_diff(n))
+                {
+                    Some((_, near)) => near.size,
+                    None => break,
+                },
+                None => break,
             };
-            let ratio = data.size[1] / data.size[0];
+            let ratio = shape[1] / shape[0];
             let mut w = fit_width(area) * pos.zoom;
             if pos.fit_page {
                 w = w.min((area.size.height - PAGE_GAP * 2.).max(px(60.)) / ratio);
@@ -564,7 +580,7 @@ impl Reader {
                 page: n,
                 rect,
                 rotation: pos.rotation,
-                raster: data.clone(),
+                raster: data.cloned(),
             });
             y += h + PAGE_GAP;
             if y >= area.bottom() {
@@ -596,6 +612,9 @@ impl Reader {
             .into_iter()
             .find(|p| p.rect.contains(&pt))
         else {
+            return;
+        };
+        let Some(raster) = sheet.raster.clone() else {
             return;
         };
         let p = sheet.local(pt);
@@ -638,8 +657,7 @@ impl Reader {
                             return;
                         }
                     }
-                    if let Some((_, text)) = sheet
-                        .raster
+                    if let Some((_, text)) = raster
                         .notes
                         .iter()
                         .find(|(q, _)| (q[0] - p[0]).hypot(q[1] - p[1]) < 0.045)
@@ -686,7 +704,10 @@ impl Reader {
             return;
         }
         let tool = m.tool;
-        let (text, marks) = sheet.raster.drag_marks(m);
+        let Some(raster) = &sheet.raster else {
+            return;
+        };
+        let (text, marks) = raster.drag_marks(m);
         if marks.is_empty() {
             self.status = "No selectable text here".into();
         } else if tool == Tool::Select {
@@ -714,8 +735,9 @@ impl Reader {
         }
         if let Some((active, sheet, mark)) = &self.drawing
             && *active == id
+            && let Some(raster) = &sheet.raster
         {
-            let (_, preview) = sheet.raster.drag_marks(mark.clone());
+            let (_, preview) = raster.drag_marks(mark.clone());
             marks.extend(preview);
         }
         let bars = self.bars(id, area, &pages);
@@ -731,7 +753,8 @@ impl Reader {
                 matches!(self.tool, Tool::Select | Tool::Highlight | Tool::Underline)
                     && pages
                         .iter()
-                        .any(|p| p.raster.glyphs.iter().any(Glyph::selectable)),
+                        .filter_map(|p| p.raster.as_ref())
+                        .any(|r| r.glyphs.iter().any(Glyph::selectable)),
                 |d| d.cursor_text(),
             )
             .size_full()
@@ -835,6 +858,25 @@ impl Reader {
                     .child("Opening page…"),
             );
         }
+        // Label each page that is still rendering in its own spot, over its blank sheet.
+        let loading: Vec<_> = pages
+            .iter()
+            .filter(|s| s.raster.is_none())
+            .map(|s| {
+                let r = s.rect;
+                div()
+                    .absolute()
+                    .left(r.origin.x - area.origin.x)
+                    .top(r.origin.y - area.origin.y)
+                    .w(r.size.width)
+                    .h(r.size.height)
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .text_color(rgb(self.palette.muted))
+                    .child(format!("Loading page {}…", s.page + 1))
+            })
+            .collect();
         pane.child(
             canvas(
                 move |bounds, window, _| {
@@ -850,14 +892,16 @@ impl Reader {
                             let r = sheet.rect;
                             window.paint_drop_shadows(r, Corners::default(), &page_shadow());
                             window.paint_quad(fill(r, white()));
-                            let _ = window.paint_image(
-                                r,
-                                r,
-                                Corners::default(),
-                                sheet.raster.image.clone(),
-                                0,
-                                false,
-                            );
+                            if let Some(raster) = &sheet.raster {
+                                let _ = window.paint_image(
+                                    r,
+                                    r,
+                                    Corners::default(),
+                                    raster.image.clone(),
+                                    0,
+                                    false,
+                                );
+                            }
                             for m in marks.iter().filter(|m| m.page == sheet.page) {
                                 sheet.paint_mark(m, window);
                             }
@@ -880,6 +924,7 @@ impl Reader {
             .inset_0()
             .size_full(),
         )
+        .children(loading)
     }
 }
 #[cfg(test)]
@@ -895,7 +940,7 @@ mod tests {
             page: 0,
             rect: Bounds::new(point(px(118.), px(66.)), size(px(800.), px(800.))),
             rotation: 0,
-            raster: Rc::new(sample_page()),
+            raster: Some(Rc::new(sample_page())),
         };
         let mut pos = Position::default();
         let mut event = PinchEvent {
@@ -924,7 +969,7 @@ mod tests {
             page: 0,
             rect: Bounds::new(point(px(218.), px(16.)), size(px(400.), px(400.))),
             rotation: 0,
-            raster: Rc::new(sample_page()),
+            raster: Some(Rc::new(sample_page())),
         }];
         let mut pos = Position {
             fit_page: true,
@@ -953,7 +998,7 @@ mod tests {
             page: 0,
             rect: Bounds::new(point(px(-100.), px(16.)), size(px(800.), px(1000.))),
             rotation: 0,
-            raster: Rc::new(sample_page()),
+            raster: Some(Rc::new(sample_page())),
         };
         let mut pos = Position {
             page: 4,
@@ -1049,14 +1094,17 @@ mod tests {
             page: 3,
             rect: Bounds::new(point(px(30.), px(50.)), size(px(800.), px(600.))),
             rotation: 1,
-            raster: Rc::new(page),
+            raster: Some(Rc::new(page)),
         };
         let mark = drag(Tool::Select, vec![[0.29, 0.11]]);
         let (word, marks) = sheet.click_selection(&mark, 2).unwrap();
         assert_eq!(word, "l’été");
         assert_eq!(
             marks[0].points,
-            [sheet.raster.glyphs[7].a, sheet.raster.glyphs[11].b]
+            [
+                sheet.raster.as_ref().unwrap().glyphs[7].a,
+                sheet.raster.as_ref().unwrap().glyphs[11].b
+            ]
         );
         let (line, marks) = sheet.click_selection(&mark, 3).unwrap();
         assert_eq!(line, "déjà l’été, ici.");
@@ -1078,19 +1126,22 @@ mod tests {
             page: 3,
             rect: Bounds::new(point(px(30.), px(50.)), size(px(800.), px(600.))),
             rotation: 1,
-            raster: Rc::new(sample_page()),
+            raster: Some(Rc::new(sample_page())),
         };
         let blank = [0.7, 0.8];
         let mut mark = drag(Tool::Select, vec![blank]);
         sheet.update_drag(&mut mark, sheet.pos(blank) + point(px(1.), px(1.)));
-        assert!(sheet.raster.drag_marks(mark).1.is_empty());
+        assert!(sheet.raster.as_ref().unwrap().drag_marks(mark).1.is_empty());
 
         let start = [0.11, 0.11];
         let mut mark = drag(Tool::Select, vec![start]);
         sheet.update_drag(&mut mark, sheet.pos([0.13, 0.11]));
-        assert_eq!(sheet.raster.drag_marks(mark.clone()).0, "ab");
+        assert_eq!(
+            sheet.raster.as_ref().unwrap().drag_marks(mark.clone()).0,
+            "ab"
+        );
         sheet.update_drag(&mut mark, sheet.pos(start));
-        assert!(sheet.raster.drag_marks(mark).1.is_empty());
+        assert!(sheet.raster.as_ref().unwrap().drag_marks(mark).1.is_empty());
     }
     #[test]
     fn horizontal_drag_previews_full_text_height() {

@@ -3,6 +3,7 @@ mod icons;
 mod model;
 mod pdf;
 mod reader;
+mod theme;
 mod ui;
 mod worker;
 use gpui::{prelude::*, *};
@@ -16,12 +17,9 @@ use std::{
     sync::Arc,
     time::Duration,
 };
+use theme::{Palette, Theme};
 use worker::{Event, Job, Key, Store, Worker};
 
-const ACCENT: u32 = 0x5545c8;
-const INK: u32 = 0x24273a;
-const MUTED: u32 = 0x697286;
-const EDGE: u32 = 0xe0e3eb;
 const COLORS: [u32; 6] = [0xffc536, 0xf46066, 0x7255db, 0x288adb, 0x18ad82, 0x30384a];
 
 enum Input {
@@ -37,6 +35,8 @@ enum Close {
 }
 struct Reader {
     state: Session,
+    palette: &'static Palette,
+    settings: bool,
     store: Store,
     worker: Worker,
     focus: FocusHandle,
@@ -118,7 +118,14 @@ impl Reader {
         .detach();
         state.drafts.retain(|_, d| !d.marks.is_empty());
         let recovered = !state.drafts.is_empty();
+        cx.observe_window_appearance(window, |s, w, cx| {
+            s.palette = s.state.theme.apply(w);
+            cx.notify();
+        })
+        .detach();
         let mut s = Self {
+            palette: state.theme.apply(window),
+            settings: false,
             state,
             store,
             worker,
@@ -549,6 +556,19 @@ impl Reader {
             }
         }
     }
+    fn set_theme(&mut self, theme: Theme, w: &Window, cx: &mut Context<Self>) {
+        if self.state.theme != theme {
+            self.state.theme = theme;
+            self.palette = theme.apply(w);
+            self.persist();
+            cx.notify();
+        }
+    }
+    fn show_settings(&mut self) {
+        self.menu = None;
+        self.peek = false;
+        self.settings = true;
+    }
     fn keypress(&mut self, e: &KeyDownEvent, w: &mut Window, cx: &mut Context<Self>) {
         let k = &e.keystroke;
         let key = k.key.as_str();
@@ -559,6 +579,25 @@ impl Reader {
                 self.close = None;
                 cx.notify()
             }
+            return;
+        }
+        if self.settings {
+            match key {
+                "escape" | "enter" => {
+                    self.settings = false;
+                    cx.notify();
+                }
+                "up" | "down" => {
+                    let next = self.state.theme.step(key == "down");
+                    self.set_theme(next, w, cx);
+                }
+                _ => {}
+            }
+            return;
+        }
+        if ctrl && key == "," {
+            self.show_settings();
+            cx.notify();
             return;
         }
         if let Some((_, s)) = &mut self.input {

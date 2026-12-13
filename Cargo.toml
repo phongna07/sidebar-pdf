@@ -20,6 +20,10 @@ blake3 = "1"
 rfd = "0.17"
 pdf_oxide = { version = "0.3.78", optional = true, default-features = false, features = ["rendering"] }
 
+[target.'cfg(windows)'.dependencies]
+raw-window-handle = "0.6"
+windows-sys = { version = "0.61", features = ["Win32_Graphics_Dwm"] }
+
 [profile.dev]
 debug = 0
 

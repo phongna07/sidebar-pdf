@@ -5586,11 +5586,13 @@ dependencies = [
  "pdf_oxide",
  "pdfium-bundled",
  "pdfium-render",
+ "raw-window-handle",
  "rfd",
  "rusqlite",
  "serde",
  "serde_json",
  "tempfile",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

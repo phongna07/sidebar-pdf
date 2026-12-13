@@ -141,6 +141,7 @@ struct Batch {
 #[derive(Serialize, Deserialize)]
 #[serde(default)]
 pub struct Session {
+    pub theme: crate::theme::Theme,
     pub tabs: Vec<Tab>,
     pub groups: Vec<Group>,
     pub panes: Vec<Id>,
@@ -156,6 +157,7 @@ pub struct Session {
 impl Default for Session {
     fn default() -> Self {
         Self {
+            theme: Default::default(),
             tabs: vec![],
             groups: vec![],
             panes: vec![],
@@ -346,6 +348,20 @@ impl Session {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::theme::Theme;
+    #[test]
+    fn theme_preference() {
+        assert_eq!(Session::default().theme, Theme::System);
+        let mut session: Session = serde_json::from_str(r#"{"width":234}"#).unwrap();
+        assert_eq!(session.theme, Theme::System);
+        for theme in [Theme::Light, Theme::Dark, Theme::System] {
+            session.theme = theme;
+            let restored: Session =
+                serde_json::from_slice(&serde_json::to_vec(&session).unwrap()).unwrap();
+            assert_eq!(restored.theme, theme);
+            assert_eq!(restored.width, 234.);
+        }
+    }
     #[test]
     fn lazy_restore() {
         let mut s = Session::default();

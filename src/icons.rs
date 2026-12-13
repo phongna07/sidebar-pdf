@@ -36,6 +36,14 @@ impl AssetSource for Icons {
             "oval" => "M22 12a10 8 0 1 0-20 0a10 8 0 1 0 20 0",
             "erase" => "M3 14L15 2l7 7-12 12H9z M8 9l7 7 M10 21h11",
             "more" => "M5 12h.5 M11.75 12h.5 M18.5 12h.5",
+            "settings" => {
+                "M10 2h4l.6 2.5 2.4 1.4 2.5-.7 2 3.5-1.9 1.8v3l1.9 1.8-2 3.5-2.5-.7-2.4 1.4L14 22h-4l-.6-2.5L7 18.1l-2.5.7-2-3.5 1.9-1.8v-3L2.5 8.7l2-3.5 2.5.7 2.4-1.4z M15.5 12a3.5 3.5 0 1 0-7 0 3.5 3.5 0 1 0 7 0"
+            }
+            "system" => "M4 4h16q2 0 2 2v9q0 2-2 2H4q-2 0-2-2V6q0-2 2-2z M12 17v4 M8 21h8",
+            "light" => {
+                "M17 12a5 5 0 1 0-10 0 5 5 0 1 0 10 0 M12 1v2 M12 21v2 M1 12h2 M21 12h2 M4.2 4.2l1.5 1.5 M18.3 18.3l1.5 1.5 M4.2 19.8l1.5-1.5 M18.3 5.7l1.5-1.5"
+            }
+            "dark" => "M21 13A9 9 0 0 1 11 3a9 9 0 1 0 10 10z",
             "history" => "M3 5v6h6 M3 11a9 9 0 1 1 2 7 M12 7v6l4 2",
             _ => return Ok(None),
         };
@@ -49,14 +57,14 @@ pub fn icon(key: &'static str, color: u32, sz: f32) -> impl IntoElement {
         .flex_none()
         .text_color(rgb(color))
 }
-pub struct Tip(pub String);
+pub struct Tip(pub String, pub u32);
 impl Render for Tip {
     fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
         div()
             .px_2()
             .py_1()
             .rounded_md()
-            .bg(rgb(0x202535))
+            .bg(rgb(self.1))
             .text_color(white())
             .text_size(px(12.))
             .child(self.0.clone())

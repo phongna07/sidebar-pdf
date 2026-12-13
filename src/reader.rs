@@ -368,7 +368,7 @@ impl Reader {
             .min_w_0()
             .overflow_hidden()
             .relative()
-            .bg(rgb(0xe6e9ef))
+            .bg(rgb(self.palette.canvas))
             .flex()
             .items_center()
             .justify_center()
@@ -406,7 +406,11 @@ impl Reader {
             );
         }
         if pages.is_empty() {
-            pane = pane.child(div().text_color(rgb(MUTED)).child("Opening page…"));
+            pane = pane.child(
+                div()
+                    .text_color(rgb(self.palette.muted))
+                    .child("Opening page…"),
+            );
         }
         pane.child(
             canvas(

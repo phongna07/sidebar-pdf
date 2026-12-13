@@ -64,6 +64,22 @@ cargo test --locked --features pdf_oxide -- --nocapture
 
 The optional comparison reads the same small test document before and after saving. It reports whether each annotation region changes. On this sample PDFium and MuPDF displayed all six marks. PDF Oxide 0.3.78 displayed none. MuPDF's editing API did not enumerate the directly embedded annotation dictionaries. Interoperability with other editors, including Acrobat and Edge, needs more testing.
 
+To package the Windows build, run `scripts\package.ps1`. It builds the release executable and produces two files in **dist**:
+
+- **Sidebar PDF.exe** is the portable build. Run it from any folder. It installs nothing.
+- **Sidebar-PDF-Setup-*version*.exe** is the installer. Building it requires Inno Setup 6.3 or later (`winget install JRSoftware.InnoSetup`). Pass `-PortableOnly` to skip it, or `-SkipBuild` to package the existing release build.
+
+The installer script is `installer/sidebar-pdf.iss`, and the version comes from Cargo.toml. Setup installs for the current user without an admin prompt by default, with an option at the start to install for all users. It adds a Start menu shortcut and offers these choices:
+
+- **Update the existing installation.** This page appears only when Setup finds an earlier install. Leave it ticked to replace the program in its current folder. Untick it to remove the old copy and pick a new folder. The saved workspace is kept either way. Setup warns before installing an older version over a newer one.
+- **Create a desktop shortcut.** Unticking it during an update removes the existing shortcut.
+- **Open .pdf files with Sidebar PDF by default.** Setup registers the app for **Open with** and **Default apps** in every case. Windows does not let installers override a default app the user picked. If another app is already the default, Setup offers to open **Default apps** so you can choose Sidebar PDF.
+- **Launch Sidebar PDF** on the last page.
+
+Setup closes a running copy before it replaces files. To update, run a newer installer. Your previous choices are preselected. For an unattended update, run `Sidebar-PDF-Setup-x.y.z.exe /VERYSILENT /SUPPRESSMSGBOXES`. To uninstall, use **Settings > Apps > Installed apps**. Uninstalling removes the program, shortcuts, and file association. It then asks whether to delete the saved workspace in %LOCALAPPDATA%\Sidebar PDF. It never touches your PDF files. Keep the `AppGuid` in the installer script unchanged, because Setup uses it to find earlier installs.
+
+The build script renders the app icon from `assets/icon/sidebar-pdf.svg` (32 px and larger) and `assets/icon/sidebar-pdf-small.svg` (16–24 px). It embeds the icon in the executable with the product name and version, so the file, window, and taskbar icons need no separate files. Edit the SVGs and rebuild to change the icon. If Explorer still shows an old icon for an existing path, sign out or run `ie4uinit.exe -show`.
+
 For a GPUI frame test, set **SIDEBAR_PDF_HOME** to an isolated session directory and **SIDEBAR_CAPTURE** to an output PNG path. Run `cargo run --locked --features visual-test` with optional PDF paths following `--`. The test build opens the annotation toolbar, renders a frame, and exits.
 
 ## Remaining work

@@ -341,7 +341,7 @@ impl Reader {
             .on_click(cx.listener(|s, _, _, cx| s.pick(cx)));
         if collapsed {
             return side
-                .child(row().h(px(52.)).justify_center().child(toggle))
+                .pt_1()
                 .child(open)
                 .child(
                     col()
@@ -376,37 +376,19 @@ impl Reader {
                         })),
                 )
                 .child(
-                    row()
-                        .h(px(45.))
+                    col()
+                        .py_2()
+                        .gap_1()
+                        .border_t_1()
+                        .border_color(rgb(palette.edge))
                         .flex_none()
-                        .justify_center()
+                        .items_center()
+                        .child(toggle)
                         .child(settings),
                 );
         }
         side = side
-            .child(
-                row()
-                    .px_3()
-                    .h(px(52.))
-                    .flex_none()
-                    .gap_2()
-                    .child(
-                        row()
-                            .size(px(28.))
-                            .bg(rgb(palette.primary))
-                            .rounded_md()
-                            .justify_center()
-                            .child(icon("library", palette.on_primary, 19.)),
-                    )
-                    .child(
-                        div()
-                            .text_size(px(15.))
-                            .font_weight(FontWeight::BOLD)
-                            .child("Sidebar PDF"),
-                    )
-                    .child(space())
-                    .child(toggle),
-            )
+            .pt_1()
             .child(open)
             .child(
                 row()
@@ -635,6 +617,7 @@ impl Reader {
                 .flex_none()
                 .px_3()
                 .gap_1()
+                .child(toggle)
                 .child(settings)
                 .child(palette.label(if self.selected.is_empty() {
                     format!("{} open", self.state.tabs.len())

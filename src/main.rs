@@ -714,10 +714,53 @@ fn main() {
                 },
                 move |w, cx| {
                     w.set_window_title("Sidebar PDF");
+                    #[cfg(windows)]
+                    set_window_icons(w);
                     cx.new(|cx| Reader::new(state, store, w, cx))
                 },
             )
             .detach_and_log_err(cx);
             cx.activate(true);
         });
+}
+
+/// Sets title bar and taskbar icons sized for the window's display scaling.
+///
+/// GPUI registers the executable's icon resource 1 (embedded by build.rs) at the system's
+/// default size, which Windows then stretches on scaled displays. The icons stay loaded for
+/// the life of the process, which matches the single main window.
+#[cfg(windows)]
+fn set_window_icons(window: &Window) {
+    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+    use windows_sys::Win32::{
+        System::LibraryLoader::GetModuleHandleW,
+        UI::{
+            HiDpi::{GetDpiForWindow, GetSystemMetricsForDpi},
+            WindowsAndMessaging::{
+                ICON_BIG, ICON_SMALL, IMAGE_ICON, LR_DEFAULTCOLOR, LoadImageW, SM_CXICON,
+                SM_CXSMICON, SendMessageW, WM_SETICON,
+            },
+        },
+    };
+
+    let Ok(handle) = HasWindowHandle::window_handle(window) else {
+        return;
+    };
+    let RawWindowHandle::Win32(win) = handle.as_raw() else {
+        return;
+    };
+    let hwnd = win.hwnd.get() as _;
+    // SAFETY: The window handle is valid for these calls, the module handle refers to this
+    // executable, and resource 1 is passed as an integer resource identifier.
+    unsafe {
+        let dpi = GetDpiForWindow(hwnd);
+        let module = GetModuleHandleW(std::ptr::null());
+        for (kind, metric) in [(ICON_SMALL, SM_CXSMICON), (ICON_BIG, SM_CXICON)] {
+            let edge = GetSystemMetricsForDpi(metric, dpi);
+            let icon = LoadImageW(module, 1 as _, IMAGE_ICON, edge, edge, LR_DEFAULTCOLOR);
+            if !icon.is_null() {
+                SendMessageW(hwnd, WM_SETICON, kind as usize, icon as isize);
+            }
+        }
+    }
 }

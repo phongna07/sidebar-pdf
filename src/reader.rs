@@ -556,8 +556,42 @@ impl Reader {
             }))
             .on_scroll(cx.listener(move |this, e: &ScrollEvent, _, cx| {
                 let d = e.delta.pixel_delta(px(36.));
-                if e.modifiers.control || e.modifiers.platform {
-                    this.zoom(id, if d.y > px(0.) { 1.1 } else { 1. / 1.1 });
+                let held = e.modifiers.control || e.modifiers.platform;
+                let zoom = match e.delta {
+                    // Each mouse wheel notch stands alone.
+                    ScrollDelta::Lines(_) => held,
+                    // A touchpad gesture keeps reporting scroll deltas through its inertia
+                    // after the fingers lift, with the modifiers held at that moment. Decide
+                    // once per gesture, so pressing Ctrl (as in Ctrl+Tab) while a scroll is
+                    // still gliding doesn't turn the rest of it into a zoom.
+                    ScrollDelta::Pixels(_) => {
+                        let now = Instant::now();
+                        let zoom = match this.scroll_gesture {
+                            Some((zoom, last))
+                                if e.touch_phase != TouchPhase::Started
+                                    && now - last < Duration::from_millis(250) =>
+                            {
+                                zoom
+                            }
+                            _ => held,
+                        };
+                        this.scroll_gesture =
+                            (e.touch_phase != TouchPhase::Ended).then_some((zoom, now));
+                        zoom
+                    }
+                };
+                if d.y == px(0.) && d.x == px(0.) {
+                    return;
+                }
+                if zoom {
+                    if d.y != px(0.) {
+                        let factor = match e.delta {
+                            ScrollDelta::Lines(_) => 1.1f32.powf(f32::from(d.y).signum()),
+                            // Zoom in proportion to the distance, one notch per 36 px.
+                            ScrollDelta::Pixels(_) => 1.1f32.powf(f32::from(d.y) / 36.),
+                        };
+                        this.zoom(id, factor);
+                    }
                 } else {
                     this.scroll(id, -f32::from(d.y), -f32::from(d.x));
                 }

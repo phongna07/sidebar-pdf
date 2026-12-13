@@ -15,7 +15,7 @@ use std::{
     path::PathBuf,
     rc::Rc,
     sync::Arc,
-    time::Duration,
+    time::{Duration, Instant},
 };
 use theme::{Accent, Palette, Theme};
 use worker::{Event, Job, Key, Store, Worker};
@@ -62,6 +62,9 @@ struct Reader {
     saving: Vec<PathBuf>,
     revision: u64,
     search: String,
+    /// Whether the touchpad scroll gesture in progress zooms, decided when it starts, and
+    /// when its last event arrived.
+    scroll_gesture: Option<(bool, Instant)>,
 }
 impl Reader {
     fn new(mut state: Session, store: Store, window: &mut Window, cx: &mut Context<Self>) -> Self {
@@ -152,6 +155,7 @@ impl Reader {
             saving: vec![],
             revision: 0,
             search: String::new(),
+            scroll_gesture: None,
         };
         s.open(initial);
         if recovered {

@@ -1,6 +1,6 @@
 use crate::{
     model::{Mark, Session},
-    pdf::{self, Engine, Raster},
+    pdf::{self, Engine, Hit, Raster},
 };
 use anyhow::{Context, Result};
 use rusqlite::{Connection, OptionalExtension};
@@ -23,8 +23,17 @@ pub enum Event {
     Ready(Key, usize, String, Raster),
     Error(PathBuf, String),
     Saved(PathBuf, Result<String>),
-    Found(PathBuf, String, Option<usize>),
+    /// Search hits so far, in page order, and whether the whole document was searched.
+    Found(PathBuf, String, Vec<Hit>, bool),
     Fatal(String),
+}
+/// A search in progress: `step` pages scanned, starting from page `from`.
+struct Scan {
+    path: PathBuf,
+    from: usize,
+    query: String,
+    step: usize,
+    hits: Vec<Hit>,
 }
 pub struct Worker {
     pub tx: mpsc::Sender<Job>,
@@ -68,14 +77,22 @@ impl Worker {
                             }
                             let _ = out.send_blocking(Event::Saved(path, saved));
                         }
-                        Job::Find(p, n, q) => find = Some((p, n, q, 0usize)),
+                        Job::Find(path, from, query) => {
+                            find = Some(Scan {
+                                path,
+                                from,
+                                query,
+                                step: 0,
+                                hits: vec![],
+                            })
+                        }
                     }
                     continue;
                 }
                 let key = queue.pop_front();
                 let path = match (&key, &find) {
                     (Some(k), _) => k.path.clone(),
-                    (None, Some((p, ..))) => p.clone(),
+                    (None, Some(f)) => f.path.clone(),
                     _ => continue,
                 };
                 let result = (|| -> Result<Option<Event>> {
@@ -93,15 +110,25 @@ impl Worker {
                         let raster = doc.render(k.page, k.width, k.rotation)?;
                         return Ok(Some(Event::Ready(k, doc.count, doc.hash.clone(), raster)));
                     }
-                    if let Some((p, n, q, step)) = find.take() {
-                        let index = (n + step) % doc.count;
-                        if doc.text(index)?.to_lowercase().contains(&q.to_lowercase()) {
-                            return Ok(Some(Event::Found(p, q, Some(index))));
+                    // Scan from the page in view and wrap around, reporting the first hits
+                    // early and then every so often, so the reader can jump right away.
+                    if let Some(mut f) = find.take() {
+                        let before = f.hits.len();
+                        f.hits
+                            .extend(doc.find((f.from + f.step) % doc.count, &f.query)?);
+                        f.step += 1;
+                        let done = f.step >= doc.count;
+                        let report = done
+                            || f.hits.len() > before && (before == 0 || f.step.is_multiple_of(24));
+                        let event = report.then(|| {
+                            let mut hits = f.hits.clone();
+                            hits.sort_by_key(|h| (h.page, h.start));
+                            Event::Found(f.path.clone(), f.query.clone(), hits, done)
+                        });
+                        if !done {
+                            find = Some(f);
                         }
-                        if step + 1 >= doc.count {
-                            return Ok(Some(Event::Found(p, q, None)));
-                        }
-                        find = Some((p, n, q, step + 1));
+                        return Ok(event);
                     }
                     Ok(None)
                 })();

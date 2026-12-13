@@ -1,7 +1,7 @@
 use super::*;
 use crate::{
     model::Position,
-    pdf::{Glyph, Link, Target},
+    pdf::{Glyph, Hit, Link, Target},
 };
 use std::{ops::Range, rc::Rc};
 use unicode_segmentation::UnicodeSegmentation;
@@ -659,6 +659,41 @@ impl Reader {
         }
         sheets
     }
+    /// Scrolls a search hit into view, a third of the way down the pane, unless it already
+    /// shows.
+    pub fn reveal(&mut self, id: Id, hit: Hit) {
+        let area = self.rects.get(&id).map(|r| r.get());
+        let pages = area.map(|a| self.sheets(id, a)).unwrap_or_default();
+        let shown = |a: Bounds<Pixels>| {
+            pages.iter().any(|s| {
+                s.page == hit.page && [hit.a, hit.b].iter().all(|&p| a.contains(&s.pos(p)))
+            })
+        };
+        if area.is_some_and(shown) {
+            return;
+        }
+        let t = self.state.tab_mut(id);
+        let Some(&(count, _)) = self.info.get(&t.path) else {
+            return;
+        };
+        let pos = &mut t.pos;
+        pos.page = hit.page.min(count - 1);
+        pos.offset = 0.;
+        let (Some(area), Some(first)) = (area, pages.first()) else {
+            return;
+        };
+        // Pages share the first shown page's size, as the scrollbars assume too.
+        let size = first.rect.size;
+        let [a, b] = [hit.a, hit.b].map(|p| rotate(p, pos.rotation));
+        let y = size.height * a[1].min(b[1]) - area.size.height / 3.;
+        pos.offset = y / (size.height + PAGE_GAP);
+        pos.normalize_offset(size.height + PAGE_GAP, area, count);
+        let room = size.width - area.size.width;
+        if room > px(0.) {
+            let x = size.width * (a[0] + b[0]) / 2. - area.size.width / 2.;
+            pos.pan = (x / room).clamp(0., 1.) - 0.5;
+        }
+    }
     pub fn scroll(&mut self, id: Id, dy: f32, dx: f32) {
         let area = self.rects[&id].get();
         let sheet = self.sheets(id, area);
@@ -776,7 +811,12 @@ impl Reader {
             .sheets(id, area)
             .into_iter()
             .find(|s| s.rect.contains(&pt))?;
-        let target = sheet.raster.as_ref()?.link_at(sheet.local(pt))?.target.clone();
+        let target = sheet
+            .raster
+            .as_ref()?
+            .link_at(sheet.local(pt))?
+            .target
+            .clone();
         Some((sheet, target))
     }
 
@@ -866,6 +906,30 @@ impl Reader {
             && *selected == id
         {
             marks.extend(lines.clone());
+        }
+        // Search hits: all of them while the find box is open, otherwise just the current one.
+        if let Some(s) = self.search.as_ref().filter(|s| s.path == path) {
+            let all = matches!(self.input, Some((Input::Find, _)));
+            for sheet in &pages {
+                let Some(raster) = &sheet.raster else {
+                    continue;
+                };
+                for h in s.hits.iter().filter(|h| h.page == sheet.page) {
+                    let current = s.current == Some((h.page, h.start));
+                    if !(all || current && s.shown) || h.start + h.len > raster.glyphs.len() {
+                        continue;
+                    }
+                    let mark = Mark {
+                        page: h.page,
+                        tool: Tool::Highlight,
+                        color: if current { 0xf46a1f } else { 0xffc536 },
+                        width: 1.,
+                        points: vec![],
+                        text: String::new(),
+                    };
+                    marks.extend(raster.text_marks(&mark, h.start..h.start + h.len).1);
+                }
+            }
         }
         if let Some((active, sheet, mark)) = &self.drawing
             && *active == id

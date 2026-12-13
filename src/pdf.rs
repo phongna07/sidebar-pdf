@@ -83,6 +83,57 @@ pub struct Link {
     pub b: Pt,
     pub target: Target,
 }
+/// One occurrence of a search term: glyphs `start..start + len` of a page, which line up
+/// with [`Raster::glyphs`], and the corners of its first and last glyph.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Hit {
+    pub page: usize,
+    pub start: usize,
+    pub len: usize,
+    pub a: Pt,
+    pub b: Pt,
+}
+fn fold(c: char) -> char {
+    c.to_lowercase().next().unwrap_or(c)
+}
+/// Glyph ranges matching `query`, ignoring case. A space in the query matches any run of
+/// whitespace, so a phrase still matches where the PDF breaks its line.
+pub fn matches(glyphs: &[Glyph], query: &str) -> Vec<std::ops::Range<usize>> {
+    let words: Vec<Vec<char>> = query
+        .split_whitespace()
+        .map(|w| w.chars().map(fold).collect())
+        .collect();
+    let mut out = vec![];
+    if words.is_empty() {
+        return out;
+    }
+    let mut i = 0;
+    'start: while i < glyphs.len() {
+        let mut j = i;
+        for (n, word) in words.iter().enumerate() {
+            if n > 0 {
+                let gap = j;
+                while j < glyphs.len() && glyphs[j].ch.is_whitespace() {
+                    j += 1;
+                }
+                if j == gap {
+                    i += 1;
+                    continue 'start;
+                }
+            }
+            for &c in word {
+                if j >= glyphs.len() || fold(glyphs[j].ch) != c {
+                    i += 1;
+                    continue 'start;
+                }
+                j += 1;
+            }
+        }
+        out.push(i..j);
+        i = j;
+    }
+    out
+}
 pub struct Raster {
     pub data: Vec<u8>,
     pub width: u32,
@@ -102,8 +153,23 @@ impl Document<'_> {
             raw,
         })
     }
+    #[cfg(test)]
     pub fn text(&self, n: usize) -> Result<String> {
         Ok(self.page(n)?.glyphs(false).iter().map(|g| g.ch).collect())
+    }
+    /// Every case-insensitive occurrence of `query` on page `n`.
+    pub fn find(&self, n: usize, query: &str) -> Result<Vec<Hit>> {
+        let glyphs = self.page(n)?.glyphs(true);
+        Ok(matches(&glyphs, query)
+            .into_iter()
+            .map(|range| Hit {
+                page: n,
+                start: range.start,
+                len: range.len(),
+                a: glyphs[range.start].a,
+                b: glyphs[range.end - 1].b,
+            })
+            .collect())
     }
     pub fn render(&self, n: usize, target: u32, rotation: u8) -> Result<Raster> {
         let page = self.page(n)?;
@@ -629,6 +695,23 @@ pub fn save(engine: &Engine, path: &Path, base: &str, marks: &[Mark]) -> Result<
 mod tests {
     use super::*;
     #[test]
+    fn matches_ignore_case_and_line_breaks() {
+        let glyphs = |s: &str| {
+            s.chars()
+                .map(|ch| Glyph {
+                    ch,
+                    a: [0., 0.],
+                    b: [0., 0.],
+                })
+                .collect::<Vec<_>>()
+        };
+        let page = glyphs("Find the find\r\nthe finder; FIND");
+        assert_eq!(matches(&page, "find"), [0..4, 9..13, 19..23, 27..31]);
+        assert_eq!(matches(&page, "find the"), [0..8, 9..18]);
+        assert!(matches(&page, "  ").is_empty());
+        assert_eq!(matches(&glyphs("aaaa"), "aa"), [0..2, 2..4]);
+    }
+    #[test]
     fn roundtrip() -> Result<()> {
         let e = Engine::init()?;
         let bytes = include_bytes!("../tests/reader.pdf").to_vec();
@@ -638,6 +721,8 @@ mod tests {
         fs::write(&path, &bytes)?;
         let before = doc.render(0, 900, 0)?;
         assert!(doc.text(0)?.contains("long documents"));
+        let hits = doc.find(0, "LONG   documents")?;
+        assert!(!hits.is_empty() && hits.iter().all(|h| h.page == 0 && h.len >= 14));
         let tools = [
             Tool::Highlight,
             Tool::Underline,

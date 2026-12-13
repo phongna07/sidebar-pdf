@@ -24,6 +24,14 @@ pub struct Field {
 }
 
 impl Field {
+    /// A field holding `text`, all of it selected so typing replaces it.
+    pub fn filled(text: String) -> Self {
+        Self {
+            selected: 0..text.len(),
+            text,
+            ..Default::default()
+        }
+    }
     fn caret(&self) -> usize {
         if self.reversed {
             self.selected.start

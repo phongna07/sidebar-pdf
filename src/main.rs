@@ -42,6 +42,31 @@ impl Input {
         }
     }
 }
+/// The last search run from the find box and the hit it is on.
+struct Search {
+    path: PathBuf,
+    query: String,
+    /// Hits found so far, in page order.
+    hits: Vec<pdf::Hit>,
+    /// The hit shown, by page and first glyph, so it holds while more hits arrive.
+    current: Option<(usize, usize)>,
+    /// The page in view when the search began, and whether it ran backwards from there.
+    from: usize,
+    back: bool,
+    /// Whether the whole document was searched.
+    done: bool,
+    /// Whether the current hit stays highlighted after the find box closes.
+    shown: bool,
+}
+impl Search {
+    fn index(&self) -> Option<usize> {
+        let c = self.current?;
+        self.hits.iter().position(|h| (h.page, h.start) == c)
+    }
+    fn same(&self, path: &PathBuf, query: &str) -> bool {
+        self.path == *path && self.query.to_lowercase() == query.to_lowercase()
+    }
+}
 enum Close {
     Tabs(Vec<Id>, Option<Id>),
     Quit,
@@ -79,7 +104,7 @@ struct Reader {
     close: Option<Close>,
     saving: Vec<PathBuf>,
     revision: u64,
-    search: String,
+    search: Option<Search>,
     /// Whether the touchpad scroll gesture in progress zooms, decided when it starts, and
     /// when its last event arrived.
     scroll_gesture: Option<(bool, Instant)>,
@@ -181,7 +206,7 @@ impl Reader {
             close: None,
             saving: vec![],
             revision: 0,
-            search: String::new(),
+            search: None,
             scroll_gesture: None,
             scrollbar: None,
             link_hover: None,
@@ -356,6 +381,9 @@ impl Reader {
         }
     }
     fn invalidate(&mut self, path: &PathBuf, window: &mut Window) {
+        if self.search.as_ref().is_some_and(|s| &s.path == path) {
+            self.search = None;
+        }
         self.info.remove(path);
         self.order.retain(|k| &k.path != path);
         self.cache.retain(|k, v| {
@@ -450,18 +478,44 @@ impl Reader {
                 self.errors.insert(p, e);
             }
             Event::Fatal(e) => self.status = format!("PDF engine unavailable: {e}"),
-            Event::Found(p, q, result) => {
-                if let Some(id) = self
-                    .state
-                    .active()
-                    .filter(|id| self.state.tab(*id).path == p)
-                {
-                    if let Some(n) = result {
-                        self.jump(id, n);
-                        self.status = format!("“{q}” on page {}   ·   F3 for next", n + 1);
-                        self.persist();
+            Event::Found(p, q, hits, done) => {
+                if let Some(s) = self.search.as_mut().filter(|s| s.path == p && s.query == q) {
+                    s.hits = hits;
+                    s.done = done;
+                    // Hits arrive from the page in view onwards, so a forward search can
+                    // show the first one at once; a backward one waits for the rest.
+                    let first = if s.current.is_some() || s.hits.is_empty() {
+                        None
+                    } else if s.back {
+                        done.then(|| {
+                            s.hits
+                                .iter()
+                                .rposition(|h| h.page < s.from)
+                                .unwrap_or(s.hits.len() - 1)
+                        })
                     } else {
-                        self.status = format!("No matches for “{q}”");
+                        Some(s.hits.iter().position(|h| h.page >= s.from).unwrap_or(0))
+                    };
+                    let none = s.hits.is_empty();
+                    let hit = first.map(|i| s.hits[i]);
+                    if let Some(hit) = hit {
+                        s.current = Some((hit.page, hit.start));
+                    }
+                    if done {
+                        self.status = if none {
+                            format!("No matches for “{q}”")
+                        } else {
+                            String::new()
+                        };
+                    }
+                    if let Some(hit) = hit
+                        && let Some(id) = self
+                            .state
+                            .active()
+                            .filter(|id| self.state.tab(*id).path == p)
+                    {
+                        self.reveal(id, hit);
+                        self.persist();
                     }
                 }
             }
@@ -524,16 +578,56 @@ impl Reader {
             t.pos.offset = 0.;
         }
     }
-    fn find(&mut self, id: Id, next: bool) {
-        let t = self.state.tab(id);
-        if self.search.is_empty() {
+    /// Opens the find box with the last search's text selected.
+    fn open_find(&mut self) {
+        let last = self.search.as_ref().map(|s| s.query.clone());
+        self.input = Some((Input::Find, field::Field::filled(last.unwrap_or_default())));
+    }
+    /// Searches the document for the find box's text, or once that search has run, moves to
+    /// its next hit (or previous one, going backwards), wrapping around at either end.
+    fn find(&mut self, id: Id, forward: bool) {
+        let query = match &self.input {
+            Some((Input::Find, f)) => f.text.trim().to_owned(),
+            _ => self
+                .search
+                .as_ref()
+                .map(|s| s.query.clone())
+                .unwrap_or_default(),
+        };
+        if query.is_empty() {
             return;
         }
-        let _ = self.worker.tx.send(Job::Find(
-            t.path.clone(),
-            t.pos.page + usize::from(next),
-            self.search.clone(),
-        ));
+        let t = self.state.tab(id);
+        let (path, page) = (t.path.clone(), t.pos.page);
+        if let Some(s) = self.search.as_mut().filter(|s| s.same(&path, &query)) {
+            s.shown = true;
+            // Until the first hit arrives there is nowhere to move to.
+            if let Some(i) = s.index() {
+                let n = s.hits.len();
+                let hit = s.hits[if forward {
+                    (i + 1) % n
+                } else {
+                    (i + n - 1) % n
+                }];
+                s.current = Some((hit.page, hit.start));
+                self.reveal(id, hit);
+            }
+            return;
+        }
+        let _ = self
+            .worker
+            .tx
+            .send(Job::Find(path.clone(), page, query.clone()));
+        self.search = Some(Search {
+            path,
+            query,
+            hits: vec![],
+            current: None,
+            from: page,
+            back: !forward,
+            done: false,
+            shown: true,
+        });
         self.status = "Searching…".into();
     }
     fn submit(&mut self) {
@@ -571,12 +665,8 @@ impl Reader {
                     self.jump(id, n.saturating_sub(1));
                 }
             }
-            Input::Find => {
-                if let Some(id) = active {
-                    self.search = text;
-                    self.find(id, false);
-                }
-            }
+            // Enter steps through hits in the find box instead; see `Reader::find`.
+            Input::Find => {}
             Input::Note(id, mut m) => {
                 if !text.is_empty() {
                     m.text = text;
@@ -637,6 +727,11 @@ impl Reader {
         if self.input.is_some() {
             match key {
                 "escape" => self.input = None,
+                "enter" | "f3" if matches!(self.input, Some((Input::Find, _))) => {
+                    if let Some(id) = self.state.active() {
+                        self.find(id, !shift)
+                    }
+                }
                 "enter" => self.submit(),
                 // Typed characters go on to the field's platform text input.
                 _ if !self.field_key(k, cx) => return,
@@ -655,6 +750,9 @@ impl Reader {
                 self.status.clear();
                 self.selection = None;
                 self.tool = Tool::Select;
+                if let Some(s) = &mut self.search {
+                    s.shown = false;
+                }
             }
             (true, "o") => self.pick(cx),
             (true, "b") => self.state.collapsed = !self.state.collapsed,
@@ -686,8 +784,8 @@ impl Reader {
                         (true, "w") => self.close_tabs(vec![id], None, w),
                         (true, "s") => self.save(vec![t.path.clone()]),
                         (true, "g") => self.input = Some((Input::Page, field::Field::default())),
-                        (true, "f") => self.input = Some((Input::Find, field::Field::default())),
-                        (_, "f3") => self.find(id, true),
+                        (true, "f") => self.open_find(),
+                        (_, "f3") => self.find(id, !shift),
                         (true, "=" | "+") => self.zoom(id, 1.15),
                         (true, "-") => self.zoom(id, 1. / 1.15),
                         (true, "0") => {

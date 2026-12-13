@@ -452,24 +452,77 @@ impl Reader {
     /// The open input as a popup panel, for [`Reader::input_floats`].
     fn input_popup(&self, cx: &mut Context<Self>) -> Stateful<Div> {
         let palette = self.palette;
-        let (input, _) = self.input.as_ref().unwrap();
-        palette
+        let (input, field) = self.input.as_ref().unwrap();
+        let panel = palette
             .menu()
-            .w(px(300.))
             .p_3()
             .gap_2()
-            .child(palette.label(input.title()))
-            .child(
-                row().gap_1().child(self.input_field(cx)).child(
-                    palette
-                        .action("confirm", "Enter ↵")
-                        .text_color(rgb(palette.accent))
-                        .on_click(cx.listener(|s, _, _, cx| {
-                            s.submit();
-                            s.sync(cx)
-                        })),
+            .child(palette.label(input.title()));
+        if let Input::Find = input {
+            let step = |forward| {
+                move |s: &mut Self, _: &mut Window| {
+                    if let Some(id) = s.state.active() {
+                        s.find(id, forward)
+                    }
+                }
+            };
+            let count = self.find_count(field.text.trim());
+            return panel.w(px(340.)).child(
+                row()
+                    .gap_1()
+                    .child(self.input_field(cx))
+                    .child(
+                        div()
+                            .flex_none()
+                            .min_w(px(44.))
+                            .px_1()
+                            .text_size(px(12.))
+                            .text_color(rgb(palette.muted))
+                            .text_right()
+                            .child(count),
+                    )
+                    .child(self.button(
+                        "up",
+                        "Previous match • Shift+Enter",
+                        false,
+                        cx,
+                        step(false),
+                    ))
+                    .child(self.button("down", "Next match • Enter", false, cx, step(true))),
+            );
+        }
+        panel.w(px(300.)).child(
+            row().gap_1().child(self.input_field(cx)).child(
+                palette
+                    .action("confirm", "Enter ↵")
+                    .text_color(rgb(palette.accent))
+                    .on_click(cx.listener(|s, _, _, cx| {
+                        s.submit();
+                        s.sync(cx)
+                    })),
+            ),
+        )
+    }
+    /// The find box's "current/total" count, once its text has been searched for.
+    fn find_count(&self, query: &str) -> String {
+        let Some(id) = self.state.active() else {
+            return String::new();
+        };
+        let path = &self.state.tab(id).path;
+        match self.search.as_ref().filter(|s| s.same(path, query)) {
+            None => String::new(),
+            Some(s) => match s.index() {
+                // A trailing "+" while the rest of the document is still being searched.
+                Some(i) => format!(
+                    "{}/{}{}",
+                    i + 1,
+                    s.hits.len(),
+                    if s.done { "" } else { "+" }
                 ),
-            )
+                None if s.done => "0/0".into(),
+                None => "…".into(),
+            },
+        }
     }
     fn input_field(&self, cx: &mut Context<Self>) -> Stateful<Div> {
         let palette = self.palette;
@@ -1050,7 +1103,11 @@ impl Reader {
                         cx,
                         move |s, _| {
                             s.menu = None;
-                            s.input = (!finding).then(|| (Input::Find, field::Field::default()));
+                            if finding {
+                                s.input = None;
+                            } else {
+                                s.open_find();
+                            }
                         },
                     ))
                     .when(finding && self.input_floats(), |d| {

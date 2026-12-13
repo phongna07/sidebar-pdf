@@ -708,7 +708,7 @@ fn main() {
             let bounds = Bounds::centered(None, size(px(1210.), px(810.)), cx);
             cx.open_window(
                 WindowOptions {
-                    window_bounds: Some(WindowBounds::Windowed(bounds)),
+                    window_bounds: Some(WindowBounds::Maximized(bounds)),
                     window_min_size: Some(size(px(790.), px(510.))),
                     ..Default::default()
                 },

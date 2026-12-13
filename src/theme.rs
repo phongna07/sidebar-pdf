@@ -136,6 +136,7 @@ impl Accent {
             (Self::Slate, true) => (0xc4d2e3, 0x576c84, 0x60748b, 0x364251, 0x2c333f),
         };
         if dark {
+            const BACKGROUND: u32 = 0x333333;
             Palette {
                 accent,
                 primary,
@@ -143,17 +144,17 @@ impl Accent {
                 primary_hover,
                 selected,
                 secondary,
-                surface: 0x22242f,
-                sidebar: 0x1c1e28,
-                canvas: 0x101118,
-                welcome: 0x171921,
+                surface: BACKGROUND,
+                sidebar: BACKGROUND,
+                canvas: BACKGROUND,
+                welcome: BACKGROUND,
                 ink: 0xf0f1f8,
                 muted: 0xafb5c9,
                 icon: 0xc6cbe0,
-                edge: 0x383c4c,
-                hover: 0x333646,
+                edge: 0x595959,
+                hover: 0x494949,
                 danger: 0xff949e,
-                overlay: 0x06071099,
+                overlay: 0x00000099,
                 tooltip: 0x45495e,
                 swatch_edge: 0xffffff66,
                 groups: [0xffc536, 0xff767e, 0x9b84ff, 0x53aaff, 0x32c89b, 0x93a0bb],

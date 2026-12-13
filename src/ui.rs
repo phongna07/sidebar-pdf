@@ -128,7 +128,7 @@ impl Reader {
     }
     pub fn filtered(&self) -> Vec<Id> {
         let query = if let Some((Input::Tabs, q)) = &self.input {
-            q.as_str()
+            q.text.as_str()
         } else {
             ""
         };
@@ -310,7 +310,7 @@ impl Reader {
                     .on_click(cx.listener(move |s, _, _, cx| {
                         s.selected = s.targets(id);
                         s.menu = None;
-                        s.input = Some((Input::Group(None), String::new()));
+                        s.input = Some((Input::Group(None), field::Field::default()));
                         cx.notify()
                     })),
             )
@@ -359,7 +359,7 @@ impl Reader {
                 palette
                     .action("rename", "Rename")
                     .on_click(cx.listener(move |s, _, _, cx| {
-                        s.input = Some((Input::Group(Some(gid)), String::new()));
+                        s.input = Some((Input::Group(Some(gid)), field::Field::default()));
                         s.menu = None;
                         cx.notify()
                     })),
@@ -452,7 +452,7 @@ impl Reader {
     /// The open input as a popup panel, for [`Reader::input_floats`].
     fn input_popup(&self, cx: &mut Context<Self>) -> Stateful<Div> {
         let palette = self.palette;
-        let (input, text) = self.input.as_ref().unwrap();
+        let (input, _) = self.input.as_ref().unwrap();
         palette
             .menu()
             .w(px(300.))
@@ -460,7 +460,7 @@ impl Reader {
             .gap_2()
             .child(palette.label(input.title()))
             .child(
-                row().gap_1().child(self.input_field(text)).child(
+                row().gap_1().child(self.input_field(cx)).child(
                     palette
                         .action("confirm", "Enter ↵")
                         .text_color(rgb(palette.accent))
@@ -471,19 +471,33 @@ impl Reader {
                 ),
             )
     }
-    fn input_field(&self, text: &str) -> Div {
+    fn input_field(&self, cx: &mut Context<Self>) -> Stateful<Div> {
         let palette = self.palette;
-        div()
-            .flex_1()
-            .min_w_0()
-            .truncate()
+        self.field_text(cx)
             .px_2()
             .py_1()
             .bg(rgb(palette.surface))
             .rounded_md()
             .border_1()
             .border_color(rgb(palette.accent))
-            .child(format!("{text}│"))
+    }
+    /// The editable text of the open input, without a frame.
+    fn field_text(&self, cx: &mut Context<Self>) -> Stateful<Div> {
+        let accent = self.palette.accent;
+        div()
+            .id("field")
+            .flex_1()
+            .min_w_0()
+            .cursor(CursorStyle::IBeam)
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|s, e: &MouseDownEvent, _, cx| s.field_mouse_down(e, cx)),
+            )
+            .child(field::FieldText {
+                view: cx.entity(),
+                caret: rgb(accent).into(),
+                highlight: rgba(accent << 8 | 0x59).into(),
+            })
     }
     fn sidebar(&self, cx: &mut Context<Self>) -> Div {
         let palette = self.palette;
@@ -593,10 +607,10 @@ impl Reader {
                         .bg(rgb(palette.surface))
                         .border_1()
                         .map(|d| match &self.input {
-                            Some((Input::Tabs, q)) if self.searching_inline() => d
+                            Some((Input::Tabs, _)) if self.searching_inline() => d
                                 .border_color(rgb(palette.accent))
                                 .child(icon("search", palette.accent, 15.))
-                                .child(div().flex_1().min_w_0().truncate().child(format!("{q}│")))
+                                .child(self.field_text(cx))
                                 .child(
                                     self.button(
                                         "close",
@@ -616,7 +630,7 @@ impl Reader {
                         .on_click(cx.listener(|s, _, _, cx| {
                             if !matches!(s.input, Some((Input::Tabs, _))) {
                                 s.menu = None;
-                                s.input = Some((Input::Tabs, String::new()));
+                                s.input = Some((Input::Tabs, field::Field::default()));
                             }
                             cx.notify()
                         })),
@@ -635,7 +649,7 @@ impl Reader {
                                 s.input = if matches!(s.input, Some((Input::Group(None), _))) {
                                     None
                                 } else {
-                                    Some((Input::Group(None), String::new()))
+                                    Some((Input::Group(None), field::Field::default()))
                                 }
                             },
                         ))
@@ -966,7 +980,8 @@ impl Reader {
                             })
                             .on_click(cx.listener(move |s, _, _, cx| {
                                 s.menu = None;
-                                s.input = (!jumping).then(|| (Input::Page, String::new()));
+                                s.input =
+                                    (!jumping).then(|| (Input::Page, field::Field::default()));
                                 cx.notify()
                             })),
                     )
@@ -1035,7 +1050,7 @@ impl Reader {
                         cx,
                         move |s, _| {
                             s.menu = None;
-                            s.input = (!finding).then(|| (Input::Find, String::new()));
+                            s.input = (!finding).then(|| (Input::Find, field::Field::default()));
                         },
                     ))
                     .when(finding && self.input_floats(), |d| {
@@ -1175,7 +1190,7 @@ impl Reader {
     }
     fn input_bar(&self, cx: &mut Context<Self>) -> Div {
         let palette = self.palette;
-        let (input, text) = self.input.as_ref().unwrap();
+        let (input, _) = self.input.as_ref().unwrap();
         row()
             .flex_none()
             .gap_3()
@@ -1183,7 +1198,7 @@ impl Reader {
             .px_3()
             .bg(rgb(palette.secondary))
             .child(palette.label(input.title()))
-            .child(self.input_field(text))
+            .child(self.input_field(cx))
             .child(
                 palette
                     .action("confirm", "Enter ↵")
@@ -1611,6 +1626,10 @@ impl Render for Reader {
                             (f32::from(w.viewport_size().width) - 520.).clamp(190., 460.),
                         );
                     }
+                    cx.notify()
+                }
+                if s.scrollbar.is_some() {
+                    s.drag_bar(e.position);
                     cx.notify()
                 }
                 if s.drawing.is_some() {

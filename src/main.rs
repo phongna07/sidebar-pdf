@@ -1,4 +1,5 @@
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
+mod field;
 mod icons;
 mod model;
 mod pdf;
@@ -65,7 +66,7 @@ struct Reader {
     tools: bool,
     drawing: Option<(Id, reader::Sheet, Mark)>,
     selection: Option<(Id, String, Vec<Mark>)>,
-    input: Option<(Input, String)>,
+    input: Option<(Input, field::Field)>,
     selected: Vec<Id>,
     menu: Option<Id>,
     /// Where the open menu was summoned by a right click; `None` attaches it to its button.
@@ -82,6 +83,10 @@ struct Reader {
     /// Whether the touchpad scroll gesture in progress zooms, decided when it starts, and
     /// when its last event arrived.
     scroll_gesture: Option<(bool, Instant)>,
+    /// The scrollbar being dragged: its pane, whether it is the vertical one, and where along
+    /// the thumb the pointer grabbed it, plus a page to measure by while the pages it scrolls
+    /// to are still rendering.
+    scrollbar: Option<(Id, bool, Pixels, reader::Sheet)>,
 }
 impl Reader {
     fn new(mut state: Session, store: Store, window: &mut Window, cx: &mut Context<Self>) -> Self {
@@ -176,6 +181,7 @@ impl Reader {
             revision: 0,
             search: String::new(),
             scroll_gesture: None,
+            scrollbar: None,
         };
         s.open(initial);
         if recovered {
@@ -530,7 +536,7 @@ impl Reader {
         let Some((input, value)) = self.input.take() else {
             return;
         };
-        let text = value.trim().to_owned();
+        let text = value.text.trim().to_owned();
         let active = self.state.active();
         match input {
             Input::Tabs => {
@@ -624,25 +630,15 @@ impl Reader {
             cx.notify();
             return;
         }
-        if let Some((_, s)) = &mut self.input {
+        if self.input.is_some() {
             match key {
                 "escape" => self.input = None,
                 "enter" => self.submit(),
-                "backspace" => {
-                    s.pop();
-                }
-                "v" if ctrl => {
-                    if let Some(v) = cx.read_from_clipboard().and_then(|i| i.text()) {
-                        s.push_str(&v)
-                    }
-                }
-                "space" => s.push(' '),
-                _ => {
-                    if !ctrl && let Some(ch) = &k.key_char {
-                        s.push_str(ch)
-                    }
-                }
+                // Typed characters go on to the field's platform text input.
+                _ if !self.field_key(k, cx) => return,
+                _ => {}
             }
+            cx.stop_propagation();
             self.sync(cx);
             return;
         }
@@ -661,7 +657,7 @@ impl Reader {
             (true, "t") if shift => self.state.reopen(),
             (true, "a") if shift => {
                 self.state.collapsed = false;
-                self.input = Some((Input::Tabs, String::new()));
+                self.input = Some((Input::Tabs, field::Field::default()));
             }
             (true, "z") => self.undo(shift),
             (true, "y") => self.undo(true),
@@ -685,8 +681,8 @@ impl Reader {
                         }
                         (true, "w") => self.close_tabs(vec![id], None, w),
                         (true, "s") => self.save(vec![t.path.clone()]),
-                        (true, "g") => self.input = Some((Input::Page, String::new())),
-                        (true, "f") => self.input = Some((Input::Find, String::new())),
+                        (true, "g") => self.input = Some((Input::Page, field::Field::default())),
+                        (true, "f") => self.input = Some((Input::Find, field::Field::default())),
                         (_, "f3") => self.find(id, true),
                         (true, "=" | "+") => self.zoom(id, 1.15),
                         (true, "-") => self.zoom(id, 1. / 1.15),

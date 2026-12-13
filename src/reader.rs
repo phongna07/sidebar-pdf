@@ -313,7 +313,182 @@ impl Position {
     }
 }
 
+const BAR: Pixels = px(8.);
+const BAR_INSET: Pixels = px(3.);
+const MIN_THUMB: Pixels = px(28.);
+
+/// A scrollbar's track and thumb in window pixels.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Bar {
+    pub vertical: bool,
+    pub track: Bounds<Pixels>,
+    pub thumb: Bounds<Pixels>,
+}
+impl Bar {
+    fn along(&self, p: Point<Pixels>) -> Pixels {
+        if self.vertical { p.y } else { p.x }
+    }
+    fn start(&self, b: Bounds<Pixels>) -> Pixels {
+        if self.vertical { b.top() } else { b.left() }
+    }
+    fn len(&self, b: Bounds<Pixels>) -> Pixels {
+        if self.vertical {
+            b.size.height
+        } else {
+            b.size.width
+        }
+    }
+    /// Where the thumb's start sits along the track, from 0 to 1.
+    fn fraction(&self, thumb_start: Pixels) -> f32 {
+        let room = self.len(self.track) - self.len(self.thumb);
+        if room <= px(0.) {
+            return 0.;
+        }
+        ((thumb_start - self.start(self.track)) / room).clamp(0., 1.)
+    }
+}
+
+/// Lay out the vertical and horizontal scrollbars for a pane showing `count` pages, using
+/// the first visible sheet's size for every page.
+fn bars(pos: &Position, area: Bounds<Pixels>, first: &Sheet, count: usize) -> [Option<Bar>; 2] {
+    let page = first.rect.size.height + PAGE_GAP;
+    let total = page * count as f32 + PAGE_GAP;
+    let wide = first.rect.size.width > area.size.width;
+    let tall = total > area.size.height;
+    let room = |b: bool| if b { BAR + BAR_INSET } else { px(0.) };
+    let mut out = [None, None];
+    if tall {
+        let track = Bounds::new(
+            point(area.right() - BAR - BAR_INSET, area.top() + BAR_INSET),
+            size(BAR, area.size.height - BAR_INSET * 2. - room(wide)),
+        );
+        let len = (track.size.height * (area.size.height / total))
+            .max(MIN_THUMB)
+            .min(track.size.height);
+        let top = page * (pos.page as f32 + pos.offset);
+        let max = total - area.size.height;
+        let frac = (top / max).clamp(0., 1.);
+        let thumb = Bounds::new(
+            point(track.left(), track.top() + (track.size.height - len) * frac),
+            size(BAR, len),
+        );
+        out[0] = Some(Bar {
+            vertical: true,
+            track,
+            thumb,
+        });
+    }
+    if wide {
+        let track = Bounds::new(
+            point(area.left() + BAR_INSET, area.bottom() - BAR - BAR_INSET),
+            size(area.size.width - BAR_INSET * 2. - room(tall), BAR),
+        );
+        let len = (track.size.width * (area.size.width / first.rect.size.width))
+            .max(MIN_THUMB)
+            .min(track.size.width);
+        let frac = (pos.pan + 0.5).clamp(0., 1.);
+        let thumb = Bounds::new(
+            point(track.left() + (track.size.width - len) * frac, track.top()),
+            size(len, BAR),
+        );
+        out[1] = Some(Bar {
+            vertical: false,
+            track,
+            thumb,
+        });
+    }
+    out
+}
+
+impl Position {
+    /// Move so the scrollbar's thumb starts at `thumb_start`.
+    fn scroll_to(
+        &mut self,
+        bar: &Bar,
+        thumb_start: Pixels,
+        area: Bounds<Pixels>,
+        first: &Sheet,
+        count: usize,
+    ) {
+        let frac = bar.fraction(thumb_start);
+        if !bar.vertical {
+            self.pan = frac - 0.5;
+            return;
+        }
+        let page = first.rect.size.height + PAGE_GAP;
+        let total = page * count as f32 + PAGE_GAP;
+        let top = (total - area.size.height).max(px(0.)) * frac / page;
+        self.page = (top.floor() as usize).min(count.saturating_sub(1));
+        self.offset = top - self.page as f32;
+        self.normalize_offset(page, area, count);
+    }
+}
+
 impl Reader {
+    /// The page that sizes the scrollbars: the first one shown, or while a scrollbar drag
+    /// waits on unrendered pages, the one measured when it began.
+    fn measure<'a>(&'a self, id: Id, pages: &'a [Sheet]) -> Option<&'a Sheet> {
+        pages.first().or(match &self.scrollbar {
+            Some((d, _, _, sheet)) if *d == id => Some(sheet),
+            _ => None,
+        })
+    }
+
+    fn bars(&self, id: Id, area: Bounds<Pixels>, pages: &[Sheet]) -> [Option<Bar>; 2] {
+        let t = self.state.tab(id);
+        match (self.measure(id, pages), self.info.get(&t.path)) {
+            (Some(first), Some(&(count, _))) => bars(&t.pos, area, first, count),
+            _ => [None, None],
+        }
+    }
+
+    /// Start dragging a scrollbar under the pointer; a press on the track outside the thumb
+    /// first centers the thumb there. Returns whether the press hit a scrollbar.
+    fn press_bar(&mut self, id: Id, pt: Point<Pixels>) -> bool {
+        let area = self.rects[&id].get();
+        let pages = self.sheets(id, area);
+        let Some(first) = pages.first() else {
+            return false;
+        };
+        let Some(bar) = self
+            .bars(id, area, &pages)
+            .into_iter()
+            .flatten()
+            .find(|b| b.track.contains(&pt))
+        else {
+            return false;
+        };
+        let grab = if bar.thumb.contains(&pt) {
+            bar.along(pt) - bar.start(bar.thumb)
+        } else {
+            bar.len(bar.thumb) * 0.5
+        };
+        self.scrollbar = Some((id, bar.vertical, grab, first.clone()));
+        self.state.select(id);
+        self.drag_bar(pt);
+        true
+    }
+
+    pub fn drag_bar(&mut self, pt: Point<Pixels>) {
+        let Some((id, vertical, grab, _)) = self.scrollbar else {
+            return;
+        };
+        let area = self.rects[&id].get();
+        let pages = self.sheets(id, area);
+        let Some(first) = self.measure(id, &pages).cloned() else {
+            return;
+        };
+        let Some(bar) = self.bars(id, area, &pages)[usize::from(!vertical)] else {
+            return;
+        };
+        let count = self.info[&self.state.tab(id).path].0;
+        let start = bar.along(pt) - grab;
+        self.state
+            .tab_mut(id)
+            .pos
+            .scroll_to(&bar, start, area, &first, count);
+    }
+
     pub fn key(&self, id: Id, page: usize) -> Key {
         let t = self.state.tab(id);
         Key {
@@ -439,7 +614,7 @@ impl Reader {
                 }
             }
             Tool::Note => {
-                self.input = Some((Input::Note(id, mark), String::new()));
+                self.input = Some((Input::Note(id, mark), field::Field::default()));
                 self.input_at = Some(pt);
             }
             _ => {
@@ -479,6 +654,12 @@ impl Reader {
         }
     }
     pub fn release(&mut self, e: &MouseUpEvent, _: &mut Window, cx: &mut Context<Self>) {
+        if self.scrollbar.is_some() {
+            self.drag_bar(e.position);
+            self.scrollbar = None;
+            self.persist_later(cx);
+            cx.notify();
+        }
         if self.resize.take().is_some() || self.drawing.is_some() {
             self.motion(e.position);
             self.finish();
@@ -525,6 +706,12 @@ impl Reader {
             let (_, preview) = sheet.raster.drag_marks(mark.clone());
             marks.extend(preview);
         }
+        let bars = self.bars(id, area, &pages);
+        let dragging = self
+            .scrollbar
+            .as_ref()
+            .and_then(|(d, v, _, _)| (*d == id).then_some(*v));
+        let (thumb, thumb_active) = (self.palette.muted, self.palette.icon);
         let entity = cx.weak_entity();
         let mut pane = div()
             .id(("pane", id))
@@ -604,6 +791,11 @@ impl Reader {
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(move |this, e: &MouseDownEvent, _, cx| {
+                    if this.press_bar(id, e.position) {
+                        cx.stop_propagation();
+                        cx.notify();
+                        return;
+                    }
                     this.press(id, e);
                     this.sync(cx);
                 }),
@@ -657,6 +849,17 @@ impl Reader {
                                 sheet.paint_mark(m, window);
                             }
                         }
+                        for bar in bars.into_iter().flatten() {
+                            let active = dragging == Some(bar.vertical);
+                            let (color, alpha) = if active {
+                                (thumb_active, 0xdd)
+                            } else {
+                                (thumb, 0x99)
+                            };
+                            window.paint_quad(
+                                fill(bar.thumb, rgba((color << 8) | alpha)).corner_radii(BAR * 0.5),
+                            );
+                        }
                     });
                 },
             )
@@ -670,7 +873,7 @@ impl Reader {
 mod tests {
     use super::{
         Arc, Bounds, Glyph, Mark, PageImage, PinchEvent, Position, Pt, Rc, RenderImage, Sheet,
-        Tool, point, px, rotate, size,
+        Tool, bars, point, px, rotate, size,
     };
     #[test]
     fn pinch_keeps_the_point_under_the_cursor_and_reverses() {
@@ -729,6 +932,47 @@ mod tests {
         assert_eq!(pos.zoom, 0.4);
         pos.zoom_by(20.);
         assert_eq!(pos.zoom, 4.);
+    }
+    #[test]
+    fn scrollbars_follow_position_and_drag_back() {
+        let area = Bounds::new(point(px(0.), px(0.)), size(px(600.), px(500.)));
+        let first = Sheet {
+            page: 0,
+            rect: Bounds::new(point(px(-100.), px(16.)), size(px(800.), px(1000.))),
+            rotation: 0,
+            raster: Rc::new(sample_page()),
+        };
+        let mut pos = Position {
+            page: 4,
+            offset: 0.25,
+            pan: 0.2,
+            zoom: 1.5,
+            ..Default::default()
+        };
+        let [Some(v), Some(h)] = bars(&pos, area, &first, 10) else {
+            panic!("both scrollbars should show");
+        };
+        assert!(v.vertical && !h.vertical);
+        assert!(v.track.bottom() < h.track.top() && h.track.right() < v.track.left());
+        assert!(v.thumb.size.height < v.track.size.height);
+
+        let before = pos;
+        pos.scroll_to(&v, v.thumb.top(), area, &first, 10);
+        pos.scroll_to(&h, h.thumb.left(), area, &first, 10);
+        assert_eq!(pos.page, before.page);
+        assert!((pos.offset - before.offset).abs() < 0.001);
+        assert!((pos.pan - before.pan).abs() < 0.001);
+
+        pos.scroll_to(&v, v.track.bottom(), area, &first, 10);
+        assert_eq!(pos.page, 9);
+        pos.scroll_to(&v, v.track.top() - px(50.), area, &first, 10);
+        assert_eq!((pos.page, pos.offset), (0, 0.));
+
+        let small = Sheet {
+            rect: Bounds::new(point(px(50.), px(16.)), size(px(500.), px(200.))),
+            ..first
+        };
+        assert_eq!(bars(&Position::default(), area, &small, 2), [None, None]);
     }
     #[test]
     fn rotation_roundtrip() {

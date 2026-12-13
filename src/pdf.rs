@@ -191,8 +191,9 @@ impl Document<'_> {
                 .min(4096. / h)
                 .min(4096. / w)
                 // At most two panes with three resident pages each. Their worst
-                // case must fit the 128 MiB cache, or prefetch evicts itself.
-                .min((5_000_000. / (w * h)).sqrt());
+                // case must fit the 384 MiB cache, or prefetch evicts itself.
+                // 12 MP still covers a full-width Letter page on a 4K screen.
+                .min((12_000_000. / (w * h)).sqrt());
             let width = (w * scale).round().clamp(1., 4096.) as u32;
             let height = (h * scale).round().clamp(1., 4096.) as u32;
             let mut data = vec![255; (width * height * 4) as usize];

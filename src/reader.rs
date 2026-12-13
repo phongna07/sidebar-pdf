@@ -339,6 +339,19 @@ fn fit_width(area: Bounds<Pixels>) -> Pixels {
     (area.size.width - px(36.)).max(px(60.))
 }
 
+/// How wide each page of a row shows, for a row whose tallest page is `tallest` times as
+/// tall as it is wide.
+fn page_width(pos: &Position, area: Bounds<Pixels>, tallest: f32) -> Pixels {
+    let step = pos.step();
+    let gaps = PAGE_GAP * (step - 1) as f32;
+    let w = ((fit_width(area) * pos.zoom - gaps) / step as f32).max(px(30.));
+    if pos.fit_page {
+        w.min((area.size.height - PAGE_GAP * 2.).max(px(60.)) / tallest)
+    } else {
+        w
+    }
+}
+
 impl Position {
     pub fn zoom_by(&mut self, factor: f32) {
         self.fit_page = false;
@@ -599,14 +612,40 @@ impl Reader {
             .scroll_to(&bar, start, area, &first, count);
     }
 
+    /// The image of page `page` in pane `id`, as wide in device pixels as its sheet shows, so
+    /// it reaches the screen pixel for pixel rather than resampled. Pages below the screen
+    /// take the width of the last one shown.
     pub fn key(&self, id: Id, page: usize) -> Key {
         let t = self.state.tab(id);
+        let width = self.rects.get(&id).map(|r| {
+            let area = r.get();
+            let sheets = self.sheets(id, area);
+            match sheets.iter().find(|s| s.page == page).or(sheets.last()) {
+                Some(s) => self.pixels(s.rect.size.width),
+                // Nothing to measure yet: guess a portrait page about A4 or Letter in shape.
+                None => self.pixels(page_width(&t.pos, area, 1.35)),
+            }
+        });
         Key {
             path: t.path.clone(),
             page,
-            width: if t.pos.zoom > 1.3 { 2200 } else { 1440 },
+            width: width.unwrap_or(1440),
             rotation: t.pos.rotation,
         }
+    }
+    /// How many device pixels span `w`.
+    fn pixels(&self, w: Pixels) -> u32 {
+        (f32::from(w) * self.scale).round().max(1.) as u32
+    }
+    /// The cached image of a page nearest `width` device pixels wide, preferably exactly it.
+    fn raster(&self, key: &Key) -> Option<&Rc<PageImage>> {
+        self.cache.get(key).or_else(|| {
+            self.cache
+                .iter()
+                .filter(|(k, _)| k.path == key.path && k.page == key.page && k.rotation == key.rotation)
+                .min_by_key(|(k, _)| k.width.abs_diff(key.width))
+                .map(|(_, v)| v)
+        })
     }
     pub fn schedule(&mut self) {
         let mut wanted = vec![];
@@ -660,16 +699,15 @@ impl Reader {
             let start = pos.page + row * step;
             let mut cells = vec![];
             for n in start..start + step {
-                let key = self.key(id, n);
-                let data = self.cache.get(&key).or_else(|| {
-                    self.cache.get(&Key {
-                        width: if key.width == 1440 { 2200 } else { 1440 },
-                        ..key.clone()
-                    })
-                });
+                let key = Key {
+                    path: t.path.clone(),
+                    page: n,
+                    width: 0,
+                    rotation: pos.rotation,
+                };
                 // A page still rendering borrows the shape of the nearest rendered page, so
                 // the pages around it stay in place while it loads.
-                let shape = match data {
+                let shape = match self.raster(&key) {
                     Some(data) => data.size,
                     None if n < count => match self
                         .cache
@@ -682,7 +720,7 @@ impl Reader {
                     },
                     None => break,
                 };
-                cells.push((n, shape[1] / shape[0], data.cloned()));
+                cells.push((key, shape[1] / shape[0]));
             }
             if cells.is_empty() {
                 break 'rows;
@@ -690,10 +728,7 @@ impl Reader {
             // Pages in a row share one width; the row fits the pane's width (or height).
             let gaps = PAGE_GAP * (step - 1) as f32;
             let tallest = cells.iter().map(|c| c.1).fold(0., f32::max);
-            let mut w = ((fit_width(area) * pos.zoom - gaps) / step as f32).max(px(30.));
-            if pos.fit_page {
-                w = w.min((area.size.height - PAGE_GAP * 2.).max(px(60.)) / tallest);
-            }
+            let w = page_width(&pos, area, tallest);
             let h = w * tallest;
             if row == 0 {
                 y -= (h + PAGE_GAP) * pos.offset;
@@ -701,12 +736,23 @@ impl Reader {
             let row_w = w * step as f32 + gaps;
             let x = area.origin.x + (area.size.width - row_w) * 0.5
                 - (row_w - area.size.width).max(px(0.)) * pos.pan;
-            for (i, (n, ratio, raster)) in cells.into_iter().enumerate() {
+            // Sheets start on a device pixel and span whole device pixels, exactly as many as
+            // their image has, so the GPU copies it to the screen without resampling.
+            let pixels = self.pixels(w);
+            let snap = |v: Pixels| px((f32::from(v) * self.scale).round() / self.scale);
+            let width = px(pixels as f32 / self.scale);
+            for (i, (mut key, ratio)) in cells.into_iter().enumerate() {
+                key.width = pixels;
+                let raster = self.raster(&key).cloned();
+                let height = match &raster {
+                    Some(r) if r.size[0] == pixels as f32 => px(r.size[1] / self.scale),
+                    _ => width * ratio,
+                };
                 sheets.push(Sheet {
-                    page: n,
+                    page: key.page,
                     rect: Bounds::new(
-                        point(x + (w + PAGE_GAP) * i as f32, y),
-                        size(w, w * ratio),
+                        point(snap(x + (w + PAGE_GAP) * i as f32), snap(y)),
+                        size(width, height),
                     ),
                     rotation: pos.rotation,
                     raster,

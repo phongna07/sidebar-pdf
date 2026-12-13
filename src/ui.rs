@@ -1494,6 +1494,7 @@ impl Reader {
 impl Render for Reader {
     fn render(&mut self, w: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let palette = self.palette;
+        self.scale = w.scale_factor();
         self.schedule();
         let side = if self.state.collapsed {
             54.

@@ -80,6 +80,8 @@ struct Reader {
     focus: FocusHandle,
     cache: HashMap<Key, Rc<PageImage>>,
     order: VecDeque<Key>,
+    /// Device pixels per logical pixel, so pages render at exactly the size they show.
+    scale: f32,
     requested: Vec<Key>,
     info: HashMap<PathBuf, (usize, String)>,
     errors: HashMap<PathBuf, String>,
@@ -195,6 +197,7 @@ impl Reader {
             focus,
             cache: HashMap::new(),
             order: VecDeque::new(),
+            scale: window.scale_factor(),
             requested: vec![],
             info: HashMap::new(),
             errors: HashMap::new(),
@@ -474,14 +477,27 @@ impl Reader {
                     })
                     .map(|(id, n)| self.key(id, n))
                     .collect::<Vec<_>>();
+                // Until a page's image at its current size arrives, the older sizes of it
+                // stand in on screen, so they stay too.
+                let pending: Vec<_> = visible
+                    .iter()
+                    .filter(|v| !self.cache.contains_key(*v))
+                    .cloned()
+                    .collect();
+                let kept = |k: &Key| {
+                    visible.contains(k)
+                        || pending.iter().any(|v| {
+                            v.path == k.path && v.page == k.page && v.rotation == k.rotation
+                        })
+                };
                 while self
                     .cache
                     .values()
                     .map(|p| p.size[0] * p.size[1] * 4.)
                     .sum::<f32>()
-                    > 128. * 1024. * 1024.
+                    > 384. * 1024. * 1024.
                 {
-                    let Some(i) = self.order.iter().position(|k| !visible.contains(k)) else {
+                    let Some(i) = self.order.iter().position(|k| !kept(k)) else {
                         break;
                     };
                     let old = self.order.remove(i).unwrap();

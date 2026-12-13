@@ -25,7 +25,9 @@ Use Up and Down to change the theme, Left and Right to change the accent, and En
 
 ### Read and annotate
 
-Scroll through pages, click the page counter to jump, or use the fit and rotation buttons. The zoom percentage is relative to fit width. Drag across text in selection mode and press Ctrl+C to copy.
+With the pointer over a PDF, spread two fingers on the trackpad to zoom in or pinch them together to zoom out. Slide both fingers together to scroll. In split view, the gesture affects the pane under the pointer.
+
+Scroll through pages, click the page counter to jump, or use the fit and rotation buttons. The zoom percentage is relative to fit width. In selection mode, drag across text, double-click a word, or triple-click a line. Press Ctrl+C to copy. Click elsewhere to clear the selection.
 
 Open the pencil toolbar. Choose highlight or underline and drag over text. For a note, click the page, type the note, then press Enter. Click a note with the selection tool to read it in the status bar. Drag to draw ink, rectangles, and ellipses. Click the thickness value to cycle widths. The eraser removes a whole unsaved mark. A dot on a tab indicates pending changes.
 

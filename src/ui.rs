@@ -1324,6 +1324,11 @@ impl Render for Reader {
                 s.sync(cx)
             }))
             .on_key_down(cx.listener(Self::keypress))
+            .capture_any_mouse_down(cx.listener(|s, e: &MouseDownEvent, _, cx| {
+                if e.button == MouseButton::Left && s.selection.take().is_some() {
+                    cx.notify();
+                }
+            }))
             .on_mouse_move(cx.listener(move |s, e: &MouseMoveEvent, w, cx| {
                 if let Some(split) = s.resize {
                     let x = f32::from(e.position.x);
@@ -1342,15 +1347,7 @@ impl Render for Reader {
                     cx.notify()
                 }
             }))
-            .on_mouse_up(
-                MouseButton::Left,
-                cx.listener(|s, e: &MouseUpEvent, _, cx| {
-                    if s.resize.take().is_some() || s.drawing.is_some() {
-                        s.motion(e.position);
-                        s.finish();
-                        s.sync(cx);
-                    }
-                }),
-            )
+            .on_mouse_up(MouseButton::Left, cx.listener(Self::release))
+            .on_mouse_up_out(MouseButton::Left, cx.listener(Self::release))
     }
 }

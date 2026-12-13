@@ -481,12 +481,7 @@ impl Reader {
         }
     }
     fn zoom(&mut self, id: Id, factor: f32) {
-        let pos = &mut self.state.tab_mut(id).pos;
-        pos.fit_page = false;
-        pos.zoom = (pos.zoom * factor).clamp(0.4, 4.);
-        if pos.zoom <= 1. {
-            pos.pan = 0.;
-        }
+        self.state.tab_mut(id).pos.zoom_by(factor);
     }
     fn jump(&mut self, id: Id, n: usize) {
         let t = self.state.tab_mut(id);

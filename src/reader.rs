@@ -1,6 +1,7 @@
 use super::*;
-use crate::pdf::Glyph;
-use std::rc::Rc;
+use crate::{model::Position, pdf::Glyph};
+use std::{ops::Range, rc::Rc};
+use unicode_segmentation::UnicodeSegmentation;
 
 pub struct PageImage {
     pub image: Arc<RenderImage>,
@@ -9,29 +10,80 @@ pub struct PageImage {
     pub notes: Vec<(Pt, String)>,
 }
 impl PageImage {
-    pub fn lines(&self, p: Pt, q: Pt) -> (String, Vec<Vec<Pt>>) {
-        let nearest = |pt: Pt| {
-            self.glyphs
-                .iter()
-                .enumerate()
-                .filter(|(_, g)| g.b[1] > g.a[1])
-                .min_by_key(|(_, g)| {
-                    (((g.a[0] + g.b[0]) * 0.5 - pt[0]).hypot((g.a[1] + g.b[1]) - pt[1] * 2.)
-                        * 100000.) as u32
-                })
-                .map(|(i, _)| i)
+    fn nearest(&self, pt: Pt) -> Option<usize> {
+        self.glyphs
+            .iter()
+            .enumerate()
+            .filter(|(_, g)| g.selectable())
+            .min_by_key(|(_, g)| {
+                // A point inside a wide letter should beat a nearby narrow letter.
+                let dx = (g.a[0] - pt[0]).max(pt[0] - g.b[0]).max(0.);
+                let dy = (g.a[1] - pt[1]).max(pt[1] - g.b[1]).max(0.);
+                (dx * dx + 4. * dy * dy).to_bits()
+            })
+            .map(|(i, _)| i)
+    }
+
+    fn line_at(&self, index: usize) -> Range<usize> {
+        // PDFium may give us a visual line break without a newline character.
+        let anchor = &self.glyphs[index];
+        let same_line = |g: &Glyph| {
+            !matches!(g.ch, '\r' | '\n')
+                && (!g.selectable() || (g.a[1] < anchor.b[1] && g.b[1] > anchor.a[1]))
         };
-        let (Some(i), Some(j)) = (nearest(p), nearest(q)) else {
+        let mut line = index..index + 1;
+        while line.start > 0 && same_line(&self.glyphs[line.start - 1]) {
+            line.start -= 1;
+        }
+        while line.end < self.glyphs.len() && same_line(&self.glyphs[line.end]) {
+            line.end += 1;
+        }
+        while line.start < index && self.glyphs[line.start].ch.is_whitespace() {
+            line.start += 1;
+        }
+        while line.end > index + 1 && self.glyphs[line.end - 1].ch.is_whitespace() {
+            line.end -= 1;
+        }
+        line
+    }
+
+    fn word_at(&self, index: usize, line: Range<usize>) -> Range<usize> {
+        let text: String = self.glyphs[line.clone()].iter().map(|g| g.ch).collect();
+        // Each glyph stores one Unicode scalar, not one UTF-8 byte.
+        let mut start = line.start;
+        for part in text.split_word_bounds() {
+            let end = start + part.chars().count();
+            if index < end {
+                return start..end;
+            }
+            start = end;
+        }
+        index..index + 1
+    }
+
+    // Preview and commit the same glyph-aligned marks, even for a perfectly horizontal drag.
+    fn drag_marks(&self, mark: Mark) -> (String, Vec<Mark>) {
+        if !matches!(mark.tool, Tool::Select | Tool::Highlight | Tool::Underline) {
+            return (String::new(), vec![mark]);
+        }
+        let &[p, q] = mark.points.as_slice() else {
             return Default::default();
         };
-        let mut lines: Vec<Vec<Pt>> = vec![];
+        let (Some(i), Some(j)) = (self.nearest(p), self.nearest(q)) else {
+            return Default::default();
+        };
+        self.text_marks(&mark, i.min(j)..i.max(j) + 1)
+    }
+
+    fn text_marks(&self, mark: &Mark, range: Range<usize>) -> (String, Vec<Mark>) {
+        let mut lines: Vec<Mark> = vec![];
         let mut text = String::new();
-        for g in &self.glyphs[i.min(j)..=i.max(j)] {
+        for g in &self.glyphs[range] {
             text.push(g.ch);
-            if g.ch.is_whitespace() || g.b[1] <= g.a[1] {
+            if !g.selectable() {
                 continue;
             }
-            if let Some(prev) = lines.last_mut().filter(|prev| {
+            if let Some(prev) = lines.last_mut().map(|m| &mut m.points).filter(|prev| {
                 g.a[1] < prev[1][1] && g.b[1] > prev[0][1] && g.a[0] + 0.02 >= prev[0][0]
             }) {
                 for k in 0..2 {
@@ -39,10 +91,22 @@ impl PageImage {
                     prev[1][k] = prev[1][k].max(g.b[k]);
                 }
             } else {
-                lines.push(vec![g.a, g.b]);
+                lines.push(Mark {
+                    points: vec![g.a, g.b],
+                    ..mark.clone()
+                });
             }
         }
         (text, lines)
+    }
+}
+
+impl Glyph {
+    fn selectable(&self) -> bool {
+        !self.ch.is_whitespace()
+            && !self.ch.is_control()
+            && self.b[1] > self.a[1]
+            && self.b[0] > self.a[0]
     }
 }
 
@@ -62,6 +126,27 @@ pub struct Sheet {
     pub raster: Rc<PageImage>,
 }
 impl Sheet {
+    fn click_selection(&self, mark: &Mark, clicks: usize) -> Option<(String, Vec<Mark>)> {
+        let p = mark.points[0];
+        let index = self.raster.nearest(p)?;
+        let glyph = &self.raster.glyphs[index];
+        // Allow small gaps between letters, but never snap a blank margin to distant text.
+        let closest = [
+            p[0].clamp(glyph.a[0], glyph.b[0]),
+            p[1].clamp(glyph.a[1], glyph.b[1]),
+        ];
+        if (self.pos(p) - self.pos(closest)).magnitude() > 4. {
+            return None;
+        }
+        let line = self.raster.line_at(index);
+        let range = if clicks == 2 {
+            self.raster.word_at(index, line)
+        } else {
+            line
+        };
+        Some(self.raster.text_marks(mark, range))
+    }
+
     fn pos(&self, pt: Pt) -> Point<Pixels> {
         let p = rotate(pt, self.rotation);
         self.rect.origin + point(self.rect.size.width * p[0], self.rect.size.height * p[1])
@@ -75,6 +160,19 @@ impl Sheet {
             ],
             4 - self.rotation,
         )
+    }
+    fn update_drag(&self, mark: &mut Mark, pt: Point<Pixels>) {
+        if mark.tool != Tool::Ink {
+            mark.points.truncate(1);
+        }
+        // Ignore click jitter in window pixels, independent of page zoom and rotation.
+        if mark.tool == Tool::Select && (pt - self.pos(mark.points[0])).magnitude() <= 2. {
+            return;
+        }
+        let p = self.local(pt);
+        if mark.points.last() != Some(&p) {
+            mark.points.push(p);
+        }
     }
     fn paint_mark(&self, m: &Mark, window: &mut Window) {
         let (a, b) = m.bounds();
@@ -137,6 +235,84 @@ impl Sheet {
     }
 }
 
+const PAGE_GAP: Pixels = px(16.);
+const MIN_ZOOM: f32 = 0.4;
+
+fn fit_width(area: Bounds<Pixels>) -> Pixels {
+    (area.size.width - px(36.)).max(px(60.))
+}
+
+impl Position {
+    pub fn zoom_by(&mut self, factor: f32) {
+        self.fit_page = false;
+        self.zoom = (self.zoom * factor).clamp(MIN_ZOOM, 4.);
+        if self.zoom <= 1. {
+            self.pan = 0.;
+        }
+    }
+
+    fn pinch(&mut self, event: &PinchEvent, area: Bounds<Pixels>, pages: &[Sheet], count: usize) {
+        let Some(first) = pages.first() else { return };
+        let factor = 1. + event.delta;
+        if !factor.is_finite() || factor <= 0. || factor == 1. {
+            return;
+        }
+        let width = fit_width(area);
+        // Fit page stores 100% even when the height constraint shrinks the page.
+        let current = if self.fit_page {
+            first.rect.size.width / width
+        } else {
+            self.zoom
+        };
+        if current <= MIN_ZOOM && factor < 1. {
+            return;
+        }
+        self.zoom = current;
+        self.zoom_by(factor);
+        if self.zoom == current {
+            return;
+        }
+        let new_width = width * self.zoom;
+        let scale = new_width / first.rect.size.width;
+        let height = first.rect.size.height * scale + PAGE_GAP;
+
+        // Keep the document point under the pointer fixed. Page gaps don't scale.
+        let mut anchor = event.position - first.rect.origin;
+        for page in pages.iter().skip(1) {
+            if page.rect.origin.y <= event.position.y {
+                anchor.y -= PAGE_GAP;
+            }
+        }
+        let overflow = new_width - area.size.width;
+        self.pan = if overflow > px(0.) {
+            let left = event.position.x - anchor.x * scale;
+            ((area.origin.x - left) / overflow - 0.5).clamp(-0.5, 0.5)
+        } else {
+            0.
+        };
+        let top = first.rect.origin.y - anchor.y * (scale - 1.);
+        self.offset = (area.origin.y + PAGE_GAP - top) / height;
+        self.normalize_offset(height, area, count);
+    }
+
+    fn normalize_offset(&mut self, height: Pixels, area: Bounds<Pixels>, count: usize) {
+        if self.offset < 0. && self.page > 0 {
+            self.page -= 1;
+            self.offset += 1.;
+        }
+        if self.offset >= 1. && self.page + 1 < count {
+            self.page += 1;
+            self.offset -= 1.;
+        }
+        let max = if self.page + 1 == count {
+            (1. - (area.size.height - PAGE_GAP) / height).clamp(0., 0.999)
+        } else {
+            0.999
+        };
+        self.offset = self.offset.clamp(0., max);
+    }
+}
+
 impl Reader {
     pub fn key(&self, id: Id, page: usize) -> Key {
         let t = self.state.tab(id);
@@ -174,7 +350,7 @@ impl Reader {
         let t = self.state.tab(id);
         let pos = t.pos;
         let mut sheets = vec![];
-        let mut y = area.origin.y + px(16.);
+        let mut y = area.origin.y + PAGE_GAP;
         for n in pos.page..pos.page + 3 {
             let key = self.key(id, n);
             let Some(data) = self.cache.get(&key).or_else(|| {
@@ -186,13 +362,13 @@ impl Reader {
                 break;
             };
             let ratio = data.size[1] / data.size[0];
-            let mut w = (area.size.width - px(36.)).max(px(60.)) * pos.zoom;
+            let mut w = fit_width(area) * pos.zoom;
             if pos.fit_page {
-                w = w.min((area.size.height - px(32.)).max(px(60.)) / ratio);
+                w = w.min((area.size.height - PAGE_GAP * 2.).max(px(60.)) / ratio);
             }
             let h = w * ratio;
             if n == pos.page {
-                y -= (h + px(16.)) * pos.offset;
+                y -= (h + PAGE_GAP) * pos.offset;
             }
             let x = area.origin.x + (area.size.width - w) * 0.5
                 - (w - area.size.width).max(px(0.)) * pos.pan;
@@ -203,7 +379,7 @@ impl Reader {
                 rotation: pos.rotation,
                 raster: data.clone(),
             });
-            y += h + px(16.);
+            y += h + PAGE_GAP;
             if y >= area.bottom() {
                 break;
             }
@@ -214,32 +390,20 @@ impl Reader {
         let area = self.rects[&id].get();
         let sheet = self.sheets(id, area);
         let Some(first) = sheet.first() else { return };
-        let height = f32::from(first.rect.size.height) + 16.;
+        let height = first.rect.size.height + PAGE_GAP;
         let width = f32::from(first.rect.size.width - area.size.width);
         let count = self.info[&self.state.tab(id).path].0;
         let pos = &mut self.state.tab_mut(id).pos;
         if width > 0. {
             pos.pan = (pos.pan + dx / width).clamp(-0.5, 0.5);
         }
-        pos.offset += dy / height;
-        if pos.offset < 0. && pos.page > 0 {
-            pos.page -= 1;
-            pos.offset += 1.;
-        }
-        if pos.offset >= 1. && pos.page + 1 < count {
-            pos.page += 1;
-            pos.offset -= 1.;
-        }
-        let max = if pos.page + 1 == count {
-            (1. - (f32::from(area.size.height) - 16.) / height).clamp(0., 0.999)
-        } else {
-            0.999
-        };
-        pos.offset = pos.offset.clamp(0., max);
+        pos.offset += px(dy) / height;
+        pos.normalize_offset(height, area, count);
     }
-    pub fn press(&mut self, id: Id, pt: Point<Pixels>) {
+    fn press(&mut self, id: Id, event: &MouseDownEvent) {
+        let pt = event.position;
         self.state.select(id);
-        self.selection = None;
+        self.drawing = None;
         let Some(sheet) = self
             .sheets(id, self.rects[&id].get())
             .into_iter()
@@ -293,6 +457,11 @@ impl Reader {
                         self.status = text.clone();
                         return;
                     }
+                    if event.click_count >= 2 {
+                        self.selection = sheet
+                            .click_selection(&mark, event.click_count)
+                            .map(|(text, marks)| (id, text, marks));
+                    }
                 }
                 self.drawing = Some((id, sheet, mark));
             }
@@ -300,16 +469,20 @@ impl Reader {
     }
     pub fn motion(&mut self, pt: Point<Pixels>) {
         if let Some((_, sheet, m)) = &mut self.drawing {
-            let p = sheet.local(pt);
-            if m.tool != Tool::Ink {
-                m.points.truncate(1);
-            }
-            if m.points.last() != Some(&p) {
-                m.points.push(p);
+            sheet.update_drag(m, pt);
+            if m.tool == Tool::Select && m.points.len() > 1 {
+                self.selection = None;
             }
         }
     }
-    pub fn finish(&mut self) {
+    pub fn release(&mut self, e: &MouseUpEvent, _: &mut Window, cx: &mut Context<Self>) {
+        if self.resize.take().is_some() || self.drawing.is_some() {
+            self.motion(e.position);
+            self.finish();
+            self.sync(cx);
+        }
+    }
+    fn finish(&mut self) {
         let Some((id, sheet, m)) = self.drawing.take() else {
             return;
         };
@@ -317,26 +490,13 @@ impl Reader {
             return;
         }
         let tool = m.tool;
-        if matches!(tool, Tool::Select | Tool::Highlight | Tool::Underline) {
-            let (text, lines) = sheet.raster.lines(m.points[0], m.points[1]);
-            if lines.is_empty() {
-                self.status = "No selectable text here".into();
-                return;
-            }
-            let marks = lines
-                .into_iter()
-                .map(|points| Mark {
-                    points,
-                    ..m.clone()
-                })
-                .collect::<Vec<_>>();
-            if tool == Tool::Select {
-                self.selection = Some((id, text, marks));
-            } else {
-                self.edit(id, |v| v.extend(marks));
-            }
+        let (text, marks) = sheet.raster.drag_marks(m);
+        if marks.is_empty() {
+            self.status = "No selectable text here".into();
+        } else if tool == Tool::Select {
+            self.selection = Some((id, text, marks));
         } else {
-            self.edit(id, |v| v.push(m))
+            self.edit(id, |v| v.extend(marks));
         }
     }
     pub fn pane(&mut self, id: Id, cx: &mut Context<Self>) -> impl IntoElement {
@@ -356,14 +516,22 @@ impl Reader {
         {
             marks.extend(lines.clone());
         }
-        if let Some((active, _, mark)) = &self.drawing
+        if let Some((active, sheet, mark)) = &self.drawing
             && *active == id
         {
-            marks.push(mark.clone());
+            let (_, preview) = sheet.raster.drag_marks(mark.clone());
+            marks.extend(preview);
         }
         let entity = cx.weak_entity();
         let mut pane = div()
             .id(("pane", id))
+            .when(
+                matches!(self.tool, Tool::Select | Tool::Highlight | Tool::Underline)
+                    && pages
+                        .iter()
+                        .any(|p| p.raster.glyphs.iter().any(Glyph::selectable)),
+                |d| d.cursor_text(),
+            )
             .size_full()
             .min_w_0()
             .overflow_hidden()
@@ -372,6 +540,20 @@ impl Reader {
             .flex()
             .items_center()
             .justify_center()
+            .on_pinch(cx.listener(move |this, e: &PinchEvent, _, cx| {
+                let area = this.rects[&id].get();
+                let pages = this.sheets(id, area);
+                let tab = this.state.tab_mut(id);
+                let Some(&(count, _)) = this.info.get(&tab.path) else {
+                    return;
+                };
+                let before = tab.pos;
+                tab.pos.pinch(e, area, &pages, count);
+                if before != tab.pos {
+                    this.persist_later(cx);
+                    cx.notify();
+                }
+            }))
             .on_scroll(cx.listener(move |this, e: &ScrollEvent, _, cx| {
                 let d = e.delta.pixel_delta(px(36.));
                 if e.modifiers.control || e.modifiers.platform {
@@ -385,7 +567,7 @@ impl Reader {
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(move |this, e: &MouseDownEvent, _, cx| {
-                    this.press(id, e.position);
+                    this.press(id, e);
                     this.sync(cx);
                 }),
             );
@@ -449,7 +631,68 @@ impl Reader {
 }
 #[cfg(test)]
 mod tests {
-    use super::{Arc, Glyph, PageImage, RenderImage, rotate};
+    use super::{
+        Arc, Bounds, Glyph, Mark, PageImage, PinchEvent, Position, Pt, Rc, RenderImage, Sheet,
+        Tool, point, px, rotate, size,
+    };
+    #[test]
+    fn pinch_keeps_the_point_under_the_cursor_and_reverses() {
+        let area = Bounds::new(point(px(100.), px(50.)), size(px(836.), px(632.)));
+        let mut page = Sheet {
+            page: 0,
+            rect: Bounds::new(point(px(118.), px(66.)), size(px(800.), px(800.))),
+            rotation: 0,
+            raster: Rc::new(sample_page()),
+        };
+        let mut pos = Position::default();
+        let mut event = PinchEvent {
+            position: page.pos([0.75, 0.5]),
+            delta: 0.25,
+            ..Default::default()
+        };
+        pos.pinch(&event, area, &[page.clone()], 1);
+        assert_eq!(pos.zoom, 1.25);
+        page.rect = Bounds::new(
+            point(px(18. - 164. * pos.pan), px(66. - 1016. * pos.offset)),
+            size(px(1000.), px(1000.)),
+        );
+        assert!((page.pos([0.75, 0.5]) - event.position).magnitude() < 0.001);
+        event.delta = -0.2;
+        pos.pinch(&event, area, &[page], 1);
+        assert_eq!(pos.zoom, 1.);
+        assert_eq!(pos.pan, 0.);
+        assert!(pos.offset.abs() < 0.0001);
+    }
+
+    #[test]
+    fn pinch_starts_from_displayed_fit_page_size_and_respects_limits() {
+        let area = Bounds::new(point(px(0.), px(0.)), size(px(836.), px(432.)));
+        let pages = [Sheet {
+            page: 0,
+            rect: Bounds::new(point(px(218.), px(16.)), size(px(400.), px(400.))),
+            rotation: 0,
+            raster: Rc::new(sample_page()),
+        }];
+        let mut pos = Position {
+            fit_page: true,
+            ..Default::default()
+        };
+        let mut event = PinchEvent {
+            position: area.center(),
+            ..Default::default()
+        };
+        pos.pinch(&event, area, &pages, 1);
+        assert!(pos.fit_page);
+        event.delta = -0.1;
+        pos.pinch(&event, area, &pages, 1);
+        assert!(!pos.fit_page);
+        assert_eq!(pos.zoom, 0.45);
+        assert_eq!(pos.offset, 0.);
+        pos.zoom_by(0.5);
+        assert_eq!(pos.zoom, 0.4);
+        pos.zoom_by(20.);
+        assert_eq!(pos.zoom, 4.);
+    }
     #[test]
     fn rotation_roundtrip() {
         for turn in 0..4 {
@@ -460,8 +703,7 @@ mod tests {
             }
         }
     }
-    #[test]
-    fn reverse_selection_wraps_lines() {
+    fn sample_page() -> PageImage {
         let glyphs = "abcd"
             .chars()
             .enumerate()
@@ -475,16 +717,118 @@ mod tests {
                 }
             })
             .collect();
-        let page = PageImage {
+        PageImage {
             image: Arc::new(RenderImage::new([image::Frame::new(
                 image::RgbaImage::new(2, 2),
             )])),
             size: [2., 2.],
             glyphs,
             notes: vec![],
+        }
+    }
+    fn drag(tool: Tool, points: Vec<Pt>) -> Mark {
+        Mark {
+            tool,
+            points,
+            page: 3,
+            color: 0x5393eb,
+            width: 2.,
+            text: String::new(),
+        }
+    }
+    #[test]
+    fn double_click_selects_unicode_word_and_triple_click_selects_line() {
+        let mut page = sample_page();
+        page.glyphs = "  déjà l’été, ici.  \r\nNext"
+            .chars()
+            .enumerate()
+            .map(|(i, ch)| {
+                let x = 0.1 + i as f32 * 0.02;
+                Glyph {
+                    ch,
+                    a: [x, 0.1],
+                    b: [x + 0.019, 0.13],
+                }
+            })
+            .collect();
+        let sheet = Sheet {
+            page: 3,
+            rect: Bounds::new(point(px(30.), px(50.)), size(px(800.), px(600.))),
+            rotation: 1,
+            raster: Rc::new(page),
         };
-        let (text, lines) = page.lines([0.13, 0.20], [0.11, 0.11]);
+        let mark = drag(Tool::Select, vec![[0.29, 0.11]]);
+        let (word, marks) = sheet.click_selection(&mark, 2).unwrap();
+        assert_eq!(word, "l’été");
+        assert_eq!(
+            marks[0].points,
+            [sheet.raster.glyphs[7].a, sheet.raster.glyphs[11].b]
+        );
+        let (line, marks) = sheet.click_selection(&mark, 3).unwrap();
+        assert_eq!(line, "déjà l’été, ici.");
+        assert_eq!(marks.len(), 1);
+        let blank = drag(Tool::Select, vec![[0.75, 0.75]]);
+        assert!(sheet.click_selection(&blank, 2).is_none());
+        assert!(sheet.click_selection(&blank, 3).is_none());
+    }
+    #[test]
+    fn visual_line_break_stops_word_and_line_selection_without_newline() {
+        let page = sample_page();
+        assert_eq!(page.line_at(1), 0..2);
+        assert_eq!(page.line_at(2), 2..4);
+        assert_eq!(page.word_at(2, page.line_at(2)), 2..4);
+    }
+    #[test]
+    fn click_jitter_does_not_reselect_nearest_text() {
+        let sheet = Sheet {
+            page: 3,
+            rect: Bounds::new(point(px(30.), px(50.)), size(px(800.), px(600.))),
+            rotation: 1,
+            raster: Rc::new(sample_page()),
+        };
+        let blank = [0.7, 0.8];
+        let mut mark = drag(Tool::Select, vec![blank]);
+        sheet.update_drag(&mut mark, sheet.pos(blank) + point(px(1.), px(1.)));
+        assert!(sheet.raster.drag_marks(mark).1.is_empty());
+
+        let start = [0.11, 0.11];
+        let mut mark = drag(Tool::Select, vec![start]);
+        sheet.update_drag(&mut mark, sheet.pos([0.13, 0.11]));
+        assert_eq!(sheet.raster.drag_marks(mark.clone()).0, "ab");
+        sheet.update_drag(&mut mark, sheet.pos(start));
+        assert!(sheet.raster.drag_marks(mark).1.is_empty());
+    }
+    #[test]
+    fn horizontal_drag_previews_full_text_height() {
+        let page = sample_page();
+        for tool in [Tool::Select, Tool::Highlight, Tool::Underline] {
+            let mut mark = drag(tool, vec![[0.11, 0.11]]);
+            assert!(page.drag_marks(mark.clone()).1.is_empty());
+            mark.points.push([0.13, 0.11]);
+            let (text, lines) = page.drag_marks(mark);
+            assert_eq!(text, "ab");
+            assert_eq!(lines.len(), 1);
+            assert_eq!(lines[0].points, [page.glyphs[0].a, page.glyphs[1].b]);
+            assert_eq!(lines[0].tool, tool);
+            assert_eq!(lines[0].page, 3);
+        }
+    }
+    #[test]
+    fn reverse_selection_wraps_lines() {
+        let page = sample_page();
+        let (text, lines) = page.drag_marks(drag(Tool::Select, vec![[0.13, 0.20], [0.11, 0.11]]));
         assert_eq!(text, "abcd");
         assert_eq!(lines.len(), 2);
+    }
+    #[test]
+    fn selection_keeps_internal_spaces_and_ignores_empty_pages() {
+        let mut page = sample_page();
+        page.glyphs[1].ch = ' ';
+        let mark = drag(Tool::Select, vec![[0.11, 0.11], [0.11, 0.20]]);
+        assert_eq!(page.drag_marks(mark.clone()).0, "a c");
+        page.glyphs.clear();
+        assert_eq!(page.drag_marks(mark).0, "");
+        let rect = drag(Tool::Rect, vec![[0.11, 0.11], [0.13, 0.20]]);
+        assert_eq!(page.drag_marks(rect.clone()).1[0].points, rect.points);
     }
 }

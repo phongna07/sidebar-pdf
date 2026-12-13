@@ -993,20 +993,35 @@ impl Reader {
                     // after the fingers lift, with the modifiers held at that moment. Decide
                     // once per gesture, so pressing Ctrl (as in Ctrl+Tab) while a scroll is
                     // still gliding doesn't turn the rest of it into a zoom.
+                    // Likewise, switching tabs (Ctrl+Tab) or clicking into the other pane
+                    // stops the glide instead of carrying it over to the newly shown view.
                     ScrollDelta::Pixels(_) => {
                         let now = Instant::now();
-                        let zoom = match this.scroll_gesture {
-                            Some((zoom, last))
-                                if e.touch_phase != TouchPhase::Started
-                                    && now - last < Duration::from_millis(250) =>
-                            {
-                                zoom
+                        let active = this.state.active();
+                        let ongoing = this.scroll_gesture.filter(|g| {
+                            e.touch_phase != TouchPhase::Started
+                                && now - g.last < Duration::from_millis(250)
+                        });
+                        let gesture = match ongoing {
+                            Some(mut g) => {
+                                g.dead |= g.pane != id || g.active != active;
+                                g.last = now;
+                                g
                             }
-                            _ => held,
+                            None => crate::ScrollGesture {
+                                zoom: held,
+                                last: now,
+                                pane: id,
+                                active,
+                                dead: false,
+                            },
                         };
                         this.scroll_gesture =
-                            (e.touch_phase != TouchPhase::Ended).then_some((zoom, now));
-                        zoom
+                            (e.touch_phase != TouchPhase::Ended).then_some(gesture);
+                        if gesture.dead {
+                            return;
+                        }
+                        gesture.zoom
                     }
                 };
                 if d.y == px(0.) && d.x == px(0.) {

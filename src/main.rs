@@ -105,15 +105,26 @@ struct Reader {
     saving: Vec<PathBuf>,
     revision: u64,
     search: Option<Search>,
-    /// Whether the touchpad scroll gesture in progress zooms, decided when it starts, and
-    /// when its last event arrived.
-    scroll_gesture: Option<(bool, Instant)>,
+    /// The touchpad scroll gesture in progress, including the glide after the fingers lift.
+    scroll_gesture: Option<ScrollGesture>,
     /// The scrollbar being dragged: its pane, whether it is the vertical one, and where along
     /// the thumb the pointer grabbed it, plus a page to measure by while the pages it scrolls
     /// to are still rendering.
     scrollbar: Option<(Id, bool, Pixels, reader::Sheet)>,
     /// The pane whose link is under the pointer, for the hand cursor.
     link_hover: Option<Id>,
+}
+#[derive(Clone, Copy)]
+struct ScrollGesture {
+    /// Whether it zooms, decided when it starts.
+    zoom: bool,
+    /// When its last event arrived.
+    last: Instant,
+    /// The pane it started on, and the focused pane at that moment.
+    pane: Id,
+    active: Option<Id>,
+    /// Set once the tab or the focused pane changes; the rest of the gesture is dropped.
+    dead: bool,
 }
 impl Reader {
     fn new(mut state: Session, store: Store, window: &mut Window, cx: &mut Context<Self>) -> Self {

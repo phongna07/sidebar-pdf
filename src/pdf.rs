@@ -1,0 +1,552 @@
+//! Single-threaded PDFium adapter. Native handles never leave the worker.
+use crate::model::{Mark, Pt, Tool};
+use anyhow::{Context, Result, ensure};
+use pdfium_render::prelude::*;
+use std::{
+    ffi::{c_ulong, c_void},
+    fs,
+    io::Write,
+    path::Path,
+};
+
+pub struct Engine(Box<dyn PdfiumLibraryBindings>);
+impl Engine {
+    pub fn init() -> Result<Self> {
+        let lib = Pdfium::bind_to_library(pdfium_bundled::ensure_pdfium_bundled()?)?;
+        // One engine per process, initialized and destroyed on its owner thread.
+        unsafe {
+            lib.FPDF_InitLibrary();
+        }
+        Ok(Self(lib))
+    }
+    pub fn load(&self, bytes: Vec<u8>) -> Result<Document<'_>> {
+        // The allocation backing bytes remains live and immutable until CloseDocument.
+        unsafe {
+            let raw = self.0.FPDF_LoadMemDocument64(&bytes, None);
+            ensure!(!raw.is_null(), "Invalid or password-protected PDF");
+            let count = self.0.FPDF_GetPageCount(raw).max(0) as usize;
+            let doc = Document {
+                engine: self,
+                raw,
+                count,
+                hash: blake3::hash(&bytes).to_hex().to_string(),
+                _bytes: bytes,
+            };
+            ensure!(count > 0, "No readable pages");
+            Ok(doc)
+        }
+    }
+}
+impl Drop for Engine {
+    fn drop(&mut self) {
+        unsafe { self.0.FPDF_DestroyLibrary() }
+    }
+}
+
+pub struct Document<'a> {
+    engine: &'a Engine,
+    raw: FPDF_DOCUMENT,
+    pub count: usize,
+    pub hash: String,
+    _bytes: Vec<u8>,
+}
+impl Drop for Document<'_> {
+    fn drop(&mut self) {
+        unsafe { self.engine.0.FPDF_CloseDocument(self.raw) }
+    }
+}
+
+struct Page<'a> {
+    api: &'a dyn PdfiumLibraryBindings,
+    raw: FPDF_PAGE,
+}
+impl Drop for Page<'_> {
+    fn drop(&mut self) {
+        unsafe { self.api.FPDF_ClosePage(self.raw) }
+    }
+}
+pub struct Glyph {
+    pub ch: char,
+    pub a: Pt,
+    pub b: Pt,
+}
+pub struct Raster {
+    pub data: Vec<u8>,
+    pub width: u32,
+    pub height: u32,
+    pub glyphs: Vec<Glyph>,
+    pub notes: Vec<(Pt, String)>,
+}
+
+impl Document<'_> {
+    fn page(&self, n: usize) -> Result<Page<'_>> {
+        ensure!(n < self.count, "Page {} is outside this file", n + 1);
+        let raw = unsafe { self.engine.0.FPDF_LoadPage(self.raw, n as i32) };
+        ensure!(!raw.is_null(), "Cannot open page {}", n + 1);
+        Ok(Page {
+            api: &*self.engine.0,
+            raw,
+        })
+    }
+    pub fn text(&self, n: usize) -> Result<String> {
+        Ok(self.page(n)?.glyphs(false).iter().map(|g| g.ch).collect())
+    }
+    pub fn render(&self, n: usize, target: u32, rotation: u8) -> Result<Raster> {
+        let page = self.page(n)?;
+        let api = page.api;
+        // The bitmap borrows exactly width * height * 4 initialized BGRA bytes.
+        unsafe {
+            let (mut w, mut h) = (
+                api.FPDF_GetPageWidthF(page.raw),
+                api.FPDF_GetPageHeightF(page.raw),
+            );
+            if rotation % 2 == 1 {
+                std::mem::swap(&mut w, &mut h);
+            }
+            ensure!(
+                w.is_finite() && h.is_finite() && w > 0. && h > 0.,
+                "Invalid page dimensions"
+            );
+            let scale = (target as f32 / w)
+                .min(4096. / h)
+                .min(4096. / w)
+                // At most two panes with three resident pages each. Their worst
+                // case must fit the 128 MiB cache, or prefetch evicts itself.
+                .min((5_000_000. / (w * h)).sqrt());
+            let width = (w * scale).round().clamp(1., 4096.) as u32;
+            let height = (h * scale).round().clamp(1., 4096.) as u32;
+            let mut data = vec![255; (width * height * 4) as usize];
+            let bitmap = api.FPDFBitmap_CreateEx(
+                width as _,
+                height as _,
+                4,
+                data.as_mut_ptr().cast(),
+                (width * 4) as _,
+            );
+            ensure!(!bitmap.is_null(), "Bitmap allocation failed");
+            api.FPDF_RenderPageBitmap(
+                bitmap,
+                page.raw,
+                0,
+                0,
+                width as _,
+                height as _,
+                rotation as _,
+                1,
+            );
+            api.FPDFBitmap_Destroy(bitmap);
+            Ok(Raster {
+                data,
+                width,
+                height,
+                glyphs: page.glyphs(true),
+                notes: page.notes(),
+            })
+        }
+    }
+    fn write_marks(&self, marks: &[Mark]) -> Result<Vec<u8>> {
+        let lib = &self.engine.0;
+        unsafe {
+            ensure!(
+                lib.FPDF_GetSignatureCount(self.raw) == 0,
+                "Signed PDF — saving disabled"
+            );
+            ensure!(
+                lib.FPDF_GetDocPermissions(self.raw) & 32 != 0,
+                "Annotations aren't permitted in this PDF"
+            );
+        }
+        let mut expected = std::collections::BTreeMap::new();
+        for (i, m) in marks.iter().enumerate() {
+            let p = self.page(m.page)?;
+            let count = unsafe { lib.FPDFPage_GetAnnotCount(p.raw) };
+            ensure!(count >= 0, "Cannot inspect existing annotations");
+            let id = format!("sidebar-{}-{i}", &self.hash[..20]);
+            p.add(m, &id)?;
+            expected.insert(m.page, count + 1);
+        }
+        let mut out = Writer {
+            header: FPDF_FILEWRITE {
+                version: 1,
+                WriteBlock: Some(write_block),
+            },
+            data: vec![],
+        };
+        // PDFium calls write_block synchronously with the address of this header.
+        ensure!(
+            unsafe { lib.FPDF_SaveAsCopy(self.raw, &mut out.header, 0) } != 0,
+            "PDFium could not write this file"
+        );
+        let check = self.engine.load(out.data)?;
+        ensure!(check.count == self.count, "Page count changed during save");
+        for (n, total) in expected {
+            let p = check.page(n)?;
+            ensure!(
+                unsafe { lib.FPDFPage_GetAnnotCount(p.raw) } == total,
+                "Missing annotations after saving page {}",
+                n + 1
+            );
+        }
+        Ok(check._bytes.clone())
+    }
+}
+
+#[repr(C)]
+struct Writer {
+    header: FPDF_FILEWRITE,
+    data: Vec<u8>,
+}
+unsafe extern "C" fn write_block(
+    header: *mut FPDF_FILEWRITE,
+    data: *const c_void,
+    size: c_ulong,
+) -> i32 {
+    if size == 0 {
+        return 1;
+    }
+    if data.is_null() || header.is_null() || size as usize > isize::MAX as usize {
+        return 0;
+    }
+    // repr(C) puts the PDFium header at offset zero. Buffer is valid only during this call.
+    unsafe {
+        let writer = &mut *header.cast::<Writer>();
+        if writer.data.try_reserve(size as usize).is_err() {
+            return 0;
+        }
+        writer
+            .data
+            .extend_from_slice(std::slice::from_raw_parts(data.cast(), size as usize));
+    }
+    1
+}
+
+const GRID: i32 = 100_000;
+impl Page<'_> {
+    fn to_pdf(&self, [x, y]: Pt) -> Result<FS_POINTF> {
+        let (mut u, mut v) = (0., 0.);
+        ensure!(
+            unsafe {
+                self.api.FPDF_DeviceToPage(
+                    self.raw,
+                    0,
+                    0,
+                    GRID,
+                    GRID,
+                    0,
+                    (x * GRID as f32).round() as _,
+                    (y * GRID as f32).round() as _,
+                    &mut u,
+                    &mut v,
+                )
+            } != 0,
+            "Bad page transform"
+        );
+        Ok(FS_POINTF {
+            x: u as _,
+            y: v as _,
+        })
+    }
+    fn screen(&self, x: f64, y: f64) -> Pt {
+        let (mut u, mut v) = (0, 0);
+        unsafe {
+            self.api
+                .FPDF_PageToDevice(self.raw, 0, 0, GRID, GRID, 0, x, y, &mut u, &mut v);
+        }
+        [u as f32 / GRID as f32, v as f32 / GRID as f32]
+    }
+    fn glyphs(&self, geometry: bool) -> Vec<Glyph> {
+        let api = self.api;
+        let mut result = vec![];
+        unsafe {
+            let text = api.FPDFText_LoadPage(self.raw);
+            if text.is_null() {
+                return result;
+            }
+            for i in 0..api.FPDFText_CountChars(text).min(250_000) {
+                let Some(ch) = char::from_u32(api.FPDFText_GetUnicode(text, i)) else {
+                    continue;
+                };
+                let (mut l, mut r, mut b, mut t) = (0., 0., 0., 0.);
+                let (a, z) = if geometry
+                    && api.FPDFText_GetCharBox(text, i, &mut l, &mut r, &mut b, &mut t) != 0
+                {
+                    let (p, q) = (self.screen(l, t), self.screen(r, b));
+                    (
+                        [p[0].min(q[0]), p[1].min(q[1])],
+                        [p[0].max(q[0]), p[1].max(q[1])],
+                    )
+                } else {
+                    ([0., 0.], [0., 0.])
+                };
+                result.push(Glyph { ch, a, b: z });
+            }
+            api.FPDFText_ClosePage(text);
+        }
+        result
+    }
+    fn notes(&self) -> Vec<(Pt, String)> {
+        let mut notes = vec![];
+        let api = self.api;
+        unsafe {
+            for i in 0..api.FPDFPage_GetAnnotCount(self.raw).min(10000) {
+                let annot = api.FPDFPage_GetAnnot(self.raw, i);
+                if annot.is_null() {
+                    continue;
+                }
+                if api.FPDFAnnot_GetSubtype(annot) == 1 {
+                    let mut r = FS_RECTF {
+                        left: 0.,
+                        right: 0.,
+                        top: 0.,
+                        bottom: 0.,
+                    };
+                    let mut buf = vec![0u16; 4096];
+                    let n = api.FPDFAnnot_GetStringValue(annot, "Contents", buf.as_mut_ptr(), 8192);
+                    if (2..=8192).contains(&n) && api.FPDFAnnot_GetRect(annot, &mut r) != 0 {
+                        notes.push((
+                            self.screen(r.left as _, r.top as _),
+                            String::from_utf16_lossy(&buf[..n as usize / 2 - 1]),
+                        ));
+                    }
+                }
+                api.FPDFPage_CloseAnnot(annot);
+            }
+        }
+        notes
+    }
+    fn add(&self, m: &Mark, id: &str) -> Result<()> {
+        let kind = match m.tool {
+            Tool::Highlight => 9,
+            Tool::Underline => 10,
+            Tool::Note => 1,
+            Tool::Ink => 15,
+            Tool::Rect => 5,
+            Tool::Oval => 6,
+            _ => anyhow::bail!("Unsupported tool"),
+        };
+        let api = self.api;
+        let annot = unsafe { api.FPDFPage_CreateAnnot(self.raw, kind) };
+        ensure!(!annot.is_null(), "Unsupported PDF annotation");
+        let result = self.configure(annot, m, id);
+        unsafe {
+            api.FPDFPage_CloseAnnot(annot);
+        }
+        result
+    }
+    fn configure(&self, annot: FPDF_ANNOTATION, m: &Mark, id: &str) -> Result<()> {
+        let api = self.api;
+        let pts = m
+            .points
+            .iter()
+            .map(|p| self.to_pdf(*p))
+            .collect::<Result<Vec<_>>>()?;
+        ensure!(!pts.is_empty(), "Empty annotation");
+        let mut r = FS_RECTF {
+            left: f32::MAX,
+            right: f32::MIN,
+            bottom: f32::MAX,
+            top: f32::MIN,
+        };
+        for p in &pts {
+            r.left = r.left.min(p.x);
+            r.right = r.right.max(p.x);
+            r.top = r.top.max(p.y);
+            r.bottom = r.bottom.min(p.y);
+        }
+        let c = m.color;
+        unsafe {
+            ensure!(
+                api.FPDFAnnot_SetStringValue_str(annot, "NM", id) != 0,
+                "Missing mark identifier"
+            );
+            ensure!(
+                api.FPDFAnnot_SetFlags(annot, 4) != 0,
+                "Cannot set annotation flags"
+            );
+            if m.tool == Tool::Note {
+                r.right = r.left + 20.;
+                r.bottom = r.top - 20.;
+                ensure!(
+                    api.FPDFAnnot_SetStringValue_str(annot, "Contents", &m.text) != 0,
+                    "Note failed"
+                );
+            }
+            if m.tool == Tool::Ink {
+                ensure!(
+                    api.FPDFAnnot_AddInkStroke(annot, pts.as_ptr(), pts.len() as _) >= 0,
+                    "Ink failed"
+                );
+                r.left -= m.width;
+                r.bottom -= m.width;
+                r.top += m.width;
+                r.right += m.width;
+            }
+            if matches!(m.tool, Tool::Ink | Tool::Rect | Tool::Oval) {
+                ensure!(
+                    api.FPDFAnnot_SetBorder(annot, 0., 0., m.width) != 0,
+                    "Border failed"
+                );
+            }
+            ensure!(api.FPDFAnnot_SetRect(annot, &r) != 0, "Bounds failed");
+            if matches!(m.tool, Tool::Highlight | Tool::Underline) {
+                let q = FS_QUADPOINTSF {
+                    x1: r.left,
+                    y1: r.top,
+                    x2: r.right,
+                    y2: r.top,
+                    x3: r.left,
+                    y3: r.bottom,
+                    x4: r.right,
+                    y4: r.bottom,
+                };
+                ensure!(
+                    api.FPDFAnnot_AppendAttachmentPoints(annot, &q) != 0,
+                    "Text markup failed"
+                );
+            }
+            ensure!(
+                api.FPDFAnnot_SetColor(
+                    annot,
+                    0,
+                    c >> 16,
+                    (c >> 8) & 255,
+                    c & 255,
+                    if m.tool == Tool::Highlight { 105 } else { 255 }
+                ) != 0,
+                "Color failed"
+            );
+        }
+        Ok(())
+    }
+}
+
+/// Always edit a fresh private document. Neither a partial failure nor a retry
+/// can mutate the reader's cached document or duplicate a previously added mark.
+pub fn save(engine: &Engine, path: &Path, base: &str, marks: &[Mark]) -> Result<String> {
+    let meta = fs::symlink_metadata(path)?;
+    ensure!(
+        meta.is_file() && !meta.permissions().readonly(),
+        "Cannot replace a link or read-only file"
+    );
+    let doc = engine.load(fs::read(path)?)?;
+    ensure!(
+        doc.hash == base,
+        "File changed outside Sidebar PDF. Original left untouched."
+    );
+    let output = doc.write_marks(marks)?;
+    let hash = blake3::hash(&output).to_hex().to_string();
+    let dir = path.parent().context("Missing directory")?;
+    let mut tmp = tempfile::NamedTempFile::new_in(dir)?;
+    tmp.write_all(&output)?;
+    tmp.as_file().set_permissions(meta.permissions())?;
+    tmp.as_file().sync_all()?;
+    ensure!(
+        blake3::hash(&fs::read(tmp.path())?).to_hex().as_str() == hash,
+        "Write verification failed"
+    );
+    ensure!(
+        blake3::hash(&fs::read(path)?).to_hex().as_str() == base,
+        "Source changed while saving"
+    );
+    let mut backup = tempfile::Builder::new()
+        .prefix(".sidebar-original-")
+        .suffix(".pdf")
+        .tempfile_in(dir)?;
+    backup.write_all(&doc._bytes)?;
+    backup.as_file().sync_all()?;
+    let (_, backup_path) = backup.keep()?;
+    tmp.persist(path)
+        .with_context(|| format!("Cannot replace file. Backup at {}", backup_path.display()))?;
+    ensure!(
+        fs::read(path).is_ok_and(|v| v == output),
+        "Check backup at {}",
+        backup_path.display()
+    );
+    let _ = fs::remove_file(backup_path);
+    Ok(hash)
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn roundtrip() -> Result<()> {
+        let e = Engine::init()?;
+        let bytes = include_bytes!("../tests/reader.pdf").to_vec();
+        let doc = e.load(bytes.clone())?;
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("two views ü.pdf");
+        fs::write(&path, &bytes)?;
+        let before = doc.render(0, 900, 0)?;
+        assert!(doc.text(0)?.contains("long documents"));
+        let tools = [
+            Tool::Highlight,
+            Tool::Underline,
+            Tool::Note,
+            Tool::Ink,
+            Tool::Rect,
+            Tool::Oval,
+        ];
+        let marks = tools
+            .iter()
+            .enumerate()
+            .map(|(i, tool)| {
+                let y = 0.1 + 0.13 * i as f32;
+                Mark {
+                    tool: *tool,
+                    page: 0,
+                    points: vec![[0.15, y], [0.52, y + 0.055]],
+                    color: 0xe17f24,
+                    width: 3.,
+                    text: "Hello ✓".into(),
+                }
+            })
+            .collect::<Vec<_>>();
+        assert!(save(&e, &path, "stale", &marks).is_err());
+        assert_eq!(fs::read(&path)?, bytes);
+        save(&e, &path, &doc.hash, &marks)?;
+        let out = fs::read(&path)?;
+        if let Some(to) = std::env::var_os("SIDEBAR_TEST_COPY") {
+            fs::write(to, &out)?;
+        }
+        #[cfg(feature = "pdf_oxide")]
+        {
+            use pdf_oxide::{
+                document::PdfDocument,
+                rendering::{RenderOptions, render_page},
+            };
+            let original = PdfDocument::from_bytes(bytes)?;
+            let saved = PdfDocument::from_bytes(out.clone())?;
+            assert!(original.extract_text(0)?.contains("long documents"));
+            assert_eq!(saved.page_count()?, doc.count);
+            let mut options = RenderOptions::default();
+            options.dpi = 109;
+            let original =
+                image::load_from_memory(&render_page(&original, 0, &options)?.data)?.into_rgba8();
+            let saved =
+                image::load_from_memory(&render_page(&saved, 0, &options)?.data)?.into_rgba8();
+            assert_eq!(original.dimensions(), saved.dimensions());
+            for m in &marks {
+                let y = ((m.points[0][1] - 0.01) * saved.height() as f32) as u32;
+                let different = (y..y + saved.height() / 10).any(|row| {
+                    (0..saved.width())
+                        .any(|x| original.get_pixel(x, row) != saved.get_pixel(x, row))
+                });
+                eprintln!("PDF Oxide rendered {:?}: {different}", m.tool);
+            }
+        }
+        let check = e.load(out)?;
+        let after = check.render(0, 900, 0)?;
+        assert_eq!(after.notes[0].1, "Hello ✓");
+        assert_eq!(doc.text(0)?, check.text(0)?);
+        for m in marks {
+            let start = ((m.points[0][1] - 0.01) * after.height as f32) as usize * 3600;
+            let end = start + ((after.height as f32 * 0.09) as usize) * 3600;
+            assert!(
+                before.data[start..end] != after.data[start..end],
+                "missing {:?}",
+                m.tool
+            );
+        }
+        Ok(())
+    }
+}

@@ -1,0 +1,684 @@
+#![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
+mod icons;
+mod model;
+mod pdf;
+mod reader;
+mod ui;
+mod worker;
+use gpui::{prelude::*, *};
+use model::{Id, Mark, Pt, Session, Tool};
+use reader::PageImage;
+use std::{
+    cell::Cell,
+    collections::{HashMap, VecDeque},
+    path::PathBuf,
+    rc::Rc,
+    sync::Arc,
+    time::Duration,
+};
+use worker::{Event, Job, Key, Store, Worker};
+
+const ACCENT: u32 = 0x5545c8;
+const INK: u32 = 0x24273a;
+const MUTED: u32 = 0x697286;
+const EDGE: u32 = 0xe0e3eb;
+const COLORS: [u32; 6] = [0xffc536, 0xf46066, 0x7255db, 0x288adb, 0x18ad82, 0x30384a];
+
+enum Input {
+    Tabs,
+    Group(Option<Id>),
+    Page,
+    Find,
+    Note(Id, Mark),
+}
+enum Close {
+    Tabs(Vec<Id>, Option<Id>),
+    Quit,
+}
+struct Reader {
+    state: Session,
+    store: Store,
+    worker: Worker,
+    focus: FocusHandle,
+    cache: HashMap<Key, Rc<PageImage>>,
+    order: VecDeque<Key>,
+    requested: Vec<Key>,
+    info: HashMap<PathBuf, (usize, String)>,
+    errors: HashMap<PathBuf, String>,
+    rects: HashMap<Id, Rc<Cell<Bounds<Pixels>>>>,
+    status: String,
+    tool: Tool,
+    color: usize,
+    stroke: f32,
+    tools: bool,
+    drawing: Option<(Id, reader::Sheet, Mark)>,
+    selection: Option<(Id, String, Vec<Mark>)>,
+    input: Option<(Input, String)>,
+    selected: Vec<Id>,
+    menu: Option<Id>,
+    resize: Option<bool>,
+    peek: bool,
+    close: Option<Close>,
+    saving: Vec<PathBuf>,
+    revision: u64,
+    search: String,
+}
+impl Reader {
+    fn new(mut state: Session, store: Store, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let initial = std::env::args_os().skip(1).map(PathBuf::from).collect();
+        let (worker, events) = Worker::start();
+        let incoming = store.1.clone();
+        cx.spawn_in(window, async move |this, cx| {
+            while let Ok(paths) = incoming.recv().await {
+                if cx
+                    .update(|w, cx| {
+                        this.update(cx, |s, cx| {
+                            w.activate_window();
+                            if !paths.is_empty() {
+                                s.open(paths);
+                                s.sync(cx);
+                            }
+                        })
+                    })
+                    .is_err()
+                {
+                    break;
+                }
+            }
+        })
+        .detach();
+        let focus = cx.focus_handle();
+        focus.focus(window, cx);
+        let entity = cx.weak_entity();
+        window.on_window_should_close(cx, move |_, cx| {
+            entity
+                .update(cx, |this, cx| {
+                    if !this.saving.is_empty() {
+                        return false;
+                    }
+                    if this.dirty().is_empty() {
+                        return this.flush();
+                    }
+                    this.close = Some(Close::Quit);
+                    cx.notify();
+                    false
+                })
+                .unwrap_or(true)
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            while let Ok(event) = events.recv().await {
+                if cx
+                    .update(|window, cx| this.update(cx, |s, cx| s.event(event, window, cx)))
+                    .is_err()
+                {
+                    break;
+                }
+            }
+        })
+        .detach();
+        state.drafts.retain(|_, d| !d.marks.is_empty());
+        let recovered = !state.drafts.is_empty();
+        let mut s = Self {
+            state,
+            store,
+            worker,
+            focus,
+            cache: HashMap::new(),
+            order: VecDeque::new(),
+            requested: vec![],
+            info: HashMap::new(),
+            errors: HashMap::new(),
+            rects: HashMap::new(),
+            status: String::new(),
+            tool: Tool::Select,
+            color: 0,
+            stroke: 2.,
+            tools: false,
+            drawing: None,
+            selection: None,
+            input: None,
+            selected: vec![],
+            menu: None,
+            resize: None,
+            peek: false,
+            close: None,
+            saving: vec![],
+            revision: 0,
+            search: String::new(),
+        };
+        s.open(initial);
+        if recovered {
+            s.status = "Recovered unsaved marks. Review before saving.".into();
+        }
+        s.sync(cx);
+        #[cfg(feature = "visual-test")]
+        if let (Some(dest), Some(_)) = (
+            std::env::var_os("SIDEBAR_CAPTURE"),
+            std::env::var_os("SIDEBAR_PDF_HOME"),
+        ) {
+            s.tools = true;
+            cx.spawn_in(window, async move |this, cx| {
+                for _ in 0..100 {
+                    cx.background_executor()
+                        .timer(Duration::from_millis(100))
+                        .await;
+                    let ready = this
+                        .read_with(cx, |s, _| {
+                            s.state.visible().all(|id| {
+                                s.cache.contains_key(&s.key(id, s.state.tab(id).pos.page))
+                            })
+                        })
+                        .unwrap_or(false);
+                    if ready {
+                        break;
+                    }
+                }
+                cx.background_executor()
+                    .timer(Duration::from_millis(350))
+                    .await;
+                cx.update(|w, cx| {
+                    w.render_to_image().unwrap().save(dest).unwrap();
+                    let _ = this.update(cx, |s, _| s.flush());
+                    w.remove_window();
+                })
+                .unwrap();
+            })
+            .detach();
+        }
+        s
+    }
+    fn open(&mut self, paths: Vec<PathBuf>) {
+        for p in paths {
+            if p.extension().is_some_and(|s| s.eq_ignore_ascii_case("pdf")) {
+                let path = std::path::absolute(&p).unwrap_or(p);
+                self.state.open(path);
+            }
+        }
+        self.menu = None;
+        self.selected.clear();
+        self.input = None;
+    }
+    fn pick(&mut self, cx: &mut Context<Self>) {
+        cx.spawn(async move |this, cx| {
+            if let Some(files) = rfd::AsyncFileDialog::new()
+                .add_filter("PDF documents", &["pdf"])
+                .pick_files()
+                .await
+            {
+                let paths = files.into_iter().map(|f| f.path().to_owned()).collect();
+                let _ = this.update(cx, |s, cx| {
+                    s.open(paths);
+                    s.sync(cx);
+                });
+            }
+        })
+        .detach()
+    }
+    fn persist(&mut self) {
+        self.revision += 1;
+        if let Err(e) = self.store.put(&self.state) {
+            self.status = e.to_string();
+        }
+    }
+    fn persist_later(&mut self, cx: &mut Context<Self>) {
+        self.revision += 1;
+        let rev = self.revision;
+        cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(Duration::from_millis(280))
+                .await;
+            let _ = this.update(cx, |s, _| {
+                if s.revision == rev {
+                    s.persist()
+                }
+            });
+        })
+        .detach();
+    }
+    fn flush(&mut self) -> bool {
+        if let Err(e) = self.store.put(&self.state).and_then(|_| self.store.flush()) {
+            self.status = format!("Could not save session: {e}");
+            false
+        } else {
+            true
+        }
+    }
+    fn sync(&mut self, cx: &mut Context<Self>) {
+        self.persist();
+        self.schedule();
+        cx.notify()
+    }
+    fn dirty(&self) -> Vec<PathBuf> {
+        self.state
+            .drafts
+            .iter()
+            .filter(|(_, d)| !d.marks.is_empty())
+            .map(|(p, _)| p.clone())
+            .collect()
+    }
+    fn closing(&self) -> Vec<PathBuf> {
+        let mut files = self.dirty();
+        if let Some(Close::Tabs(ids, _)) = &self.close {
+            files.retain(|p| {
+                !self
+                    .state
+                    .tabs
+                    .iter()
+                    .any(|t| t.path == *p && !ids.contains(&t.id))
+            });
+        }
+        files
+    }
+    fn close_tabs(&mut self, ids: Vec<Id>, group: Option<Id>, window: &mut Window) {
+        if !self.saving.is_empty() {
+            self.status = "Wait for Save to finish before closing tabs.".into();
+            return;
+        }
+        self.close = Some(Close::Tabs(ids, group));
+        if self.closing().is_empty() {
+            self.complete_close(window)
+        }
+    }
+    fn complete_close(&mut self, window: &mut Window) {
+        for p in self.closing() {
+            self.state.drafts.remove(&p);
+        }
+        match self.close.take() {
+            Some(Close::Tabs(ids, group)) => {
+                let paths = ids
+                    .iter()
+                    .filter_map(|id| {
+                        self.state
+                            .tabs
+                            .iter()
+                            .find(|t| t.id == *id)
+                            .map(|t| t.path.clone())
+                    })
+                    .collect::<Vec<_>>();
+                self.state.close(&ids, group);
+                for path in paths {
+                    if !self.state.tabs.iter().any(|t| t.path == path) {
+                        self.state.drafts.remove(&path);
+                        self.errors.remove(&path);
+                        self.invalidate(&path, window);
+                        let _ = self.worker.tx.send(Job::Reload(path));
+                    }
+                }
+                self.drawing = None;
+                self.selection = None;
+                self.selected.clear();
+                self.menu = None;
+                self.input = None;
+                self.rects.retain(|id, _| !ids.contains(id));
+            }
+            Some(Close::Quit) if self.flush() => window.remove_window(),
+            _ => {}
+        }
+    }
+    fn invalidate(&mut self, path: &PathBuf, window: &mut Window) {
+        self.info.remove(path);
+        self.order.retain(|k| &k.path != path);
+        self.cache.retain(|k, v| {
+            if &k.path != path {
+                return true;
+            }
+            let _ = window.drop_image(v.image.clone());
+            false
+        });
+        self.requested.clear();
+    }
+    fn save(&mut self, files: Vec<PathBuf>) {
+        if !self.saving.is_empty() {
+            return;
+        }
+        for p in files {
+            if let Some(d) = self.state.drafts.get(&p).filter(|d| !d.marks.is_empty()) {
+                self.saving.push(p.clone());
+                let _ = self
+                    .worker
+                    .tx
+                    .send(Job::Save(p, d.base.clone(), d.marks.clone()));
+            }
+        }
+        self.status = if self.saving.is_empty() {
+            "No unsaved annotations"
+        } else {
+            "Saving…"
+        }
+        .into();
+    }
+    fn event(&mut self, event: Event, window: &mut Window, cx: &mut Context<Self>) {
+        match event {
+            Event::Ready(k, count, hash, r) => {
+                if !self.state.tabs.iter().any(|t| t.path == k.path) {
+                    return;
+                }
+                for t in self.state.tabs.iter_mut().filter(|t| t.path == k.path) {
+                    t.pos.page = t.pos.page.min(count - 1);
+                }
+                if self
+                    .state
+                    .drafts
+                    .get(&k.path)
+                    .is_some_and(|d| !d.marks.is_empty() && d.base != hash)
+                {
+                    self.errors.insert(
+                        k.path.clone(),
+                        "The PDF changed since these edits. Close and discard the draft to reload."
+                            .into(),
+                    );
+                }
+                self.info.insert(k.path.clone(), (count, hash));
+                self.requested.retain(|x| x != &k);
+                if !self.cache.contains_key(&k) {
+                    let buf = image::RgbaImage::from_raw(r.width, r.height, r.data).unwrap();
+                    let image = Arc::new(RenderImage::new([image::Frame::new(buf)]));
+                    self.cache.insert(
+                        k.clone(),
+                        Rc::new(PageImage {
+                            image,
+                            size: [r.width as f32, r.height as f32],
+                            glyphs: r.glyphs,
+                            notes: r.notes,
+                        }),
+                    );
+                    self.order.push_back(k);
+                }
+                let visible = self
+                    .state
+                    .visible()
+                    .map(|id| self.key(id, self.state.tab(id).pos.page))
+                    .collect::<Vec<_>>();
+                while self
+                    .cache
+                    .values()
+                    .map(|p| p.size[0] * p.size[1] * 4.)
+                    .sum::<f32>()
+                    > 128. * 1024. * 1024.
+                {
+                    let Some(i) = self.order.iter().position(|k| !visible.contains(k)) else {
+                        break;
+                    };
+                    let old = self.order.remove(i).unwrap();
+                    if let Some(data) = self.cache.remove(&old) {
+                        let _ = window.drop_image(data.image.clone());
+                    }
+                }
+            }
+            Event::Error(p, e) => {
+                self.errors.insert(p, e);
+            }
+            Event::Fatal(e) => self.status = format!("PDF engine unavailable: {e}"),
+            Event::Found(p, q, result) => {
+                if let Some(id) = self
+                    .state
+                    .active()
+                    .filter(|id| self.state.tab(*id).path == p)
+                {
+                    if let Some(n) = result {
+                        self.jump(id, n);
+                        self.status = format!("“{q}” on page {}   ·   F3 for next", n + 1);
+                        self.persist();
+                    } else {
+                        self.status = format!("No matches for “{q}”");
+                    }
+                }
+            }
+            Event::Saved(p, res) => {
+                self.saving.retain(|x| x != &p);
+                match res {
+                    Ok(_) => {
+                        self.state.drafts.remove(&p);
+                        self.errors.remove(&p);
+                        self.invalidate(&p, window);
+
+                        self.status = "Saved to PDF".into();
+                        if self.saving.is_empty() && self.close.is_some() {
+                            self.complete_close(window);
+                        }
+                        self.persist();
+                    }
+                    Err(e) => {
+                        self.status = format!("Save failed: {e:#}");
+                        self.close = None;
+                    }
+                }
+            }
+        }
+        self.schedule();
+        cx.notify();
+    }
+    fn edit(&mut self, id: Id, f: impl FnOnce(&mut Vec<Mark>)) {
+        let path = self.state.tab(id).path.clone();
+        if self.saving.contains(&path) {
+            return;
+        }
+        let Some((_, hash)) = self.info.get(&path) else {
+            return;
+        };
+        let d = self.state.drafts.entry(path).or_default();
+        if d.marks.is_empty() {
+            d.base = hash.clone();
+        }
+        d.edit(f);
+        self.status.clear();
+    }
+    fn undo(&mut self, redo: bool) {
+        if let Some(id) = self.state.active() {
+            let p = self.state.tab(id).path.clone();
+            if !self.saving.contains(&p)
+                && let Some(d) = self.state.drafts.get_mut(&p)
+            {
+                d.undo(redo);
+            }
+        }
+    }
+    fn zoom(&mut self, id: Id, factor: f32) {
+        let pos = &mut self.state.tab_mut(id).pos;
+        pos.fit_page = false;
+        pos.zoom = (pos.zoom * factor).clamp(0.4, 4.);
+        if pos.zoom <= 1. {
+            pos.pan = 0.;
+        }
+    }
+    fn jump(&mut self, id: Id, n: usize) {
+        let t = self.state.tab_mut(id);
+        if let Some((count, _)) = self.info.get(&t.path) {
+            t.pos.page = n.min(count - 1);
+            t.pos.offset = 0.;
+        }
+    }
+    fn find(&mut self, id: Id, next: bool) {
+        let t = self.state.tab(id);
+        if self.search.is_empty() {
+            return;
+        }
+        let _ = self.worker.tx.send(Job::Find(
+            t.path.clone(),
+            t.pos.page + usize::from(next),
+            self.search.clone(),
+        ));
+        self.status = "Searching…".into();
+    }
+    fn submit(&mut self) {
+        let Some((input, value)) = self.input.take() else {
+            return;
+        };
+        let text = value.trim().to_owned();
+        let active = self.state.active();
+        match input {
+            Input::Tabs => {
+                if let Some(id) = self
+                    .filtered()
+                    .into_iter()
+                    .find(|id| self.matches(*id, &text))
+                {
+                    self.state.select(id)
+                }
+            }
+            Input::Group(Some(g)) => {
+                if !text.is_empty()
+                    && let Some(group) = self.state.groups.iter_mut().find(|x| x.id == g)
+                {
+                    group.name = text
+                }
+            }
+            Input::Group(None) => {
+                if !text.is_empty() {
+                    let g = self.state.group(text);
+                    self.state.move_tabs(&self.selected, Some(g), None, false);
+                    self.selected.clear();
+                }
+            }
+            Input::Page => {
+                if let (Some(id), Ok(n)) = (active, text.parse::<usize>()) {
+                    self.jump(id, n.saturating_sub(1));
+                }
+            }
+            Input::Find => {
+                if let Some(id) = active {
+                    self.search = text;
+                    self.find(id, false);
+                }
+            }
+            Input::Note(id, mut m) => {
+                if !text.is_empty() {
+                    m.text = text;
+                    self.edit(id, |v| v.push(m));
+                }
+            }
+        }
+    }
+    fn keypress(&mut self, e: &KeyDownEvent, w: &mut Window, cx: &mut Context<Self>) {
+        let k = &e.keystroke;
+        let key = k.key.as_str();
+        let ctrl = k.modifiers.control || k.modifiers.platform;
+        let shift = k.modifiers.shift;
+        if self.close.is_some() {
+            if key == "escape" && self.saving.is_empty() {
+                self.close = None;
+                cx.notify()
+            }
+            return;
+        }
+        if let Some((_, s)) = &mut self.input {
+            match key {
+                "escape" => self.input = None,
+                "enter" => self.submit(),
+                "backspace" => {
+                    s.pop();
+                }
+                "v" if ctrl => {
+                    if let Some(v) = cx.read_from_clipboard().and_then(|i| i.text()) {
+                        s.push_str(&v)
+                    }
+                }
+                "space" => s.push(' '),
+                _ => {
+                    if !ctrl && let Some(ch) = &k.key_char {
+                        s.push_str(ch)
+                    }
+                }
+            }
+            self.sync(cx);
+            return;
+        }
+        match (ctrl, key) {
+            (_, "escape") => {
+                self.drawing = None;
+                self.menu = None;
+                self.selected.clear();
+                self.status.clear();
+                self.selection = None;
+                self.tool = Tool::Select;
+            }
+            (true, "o") => self.pick(cx),
+            (true, "b") => self.state.collapsed = !self.state.collapsed,
+            (true, "t") if shift => self.state.reopen(),
+            (true, "a") if shift => {
+                self.state.collapsed = false;
+                self.input = Some((Input::Tabs, String::new()));
+            }
+            (true, "z") => self.undo(shift),
+            (true, "y") => self.undo(true),
+            (true, "c") => {
+                if let Some((_, text, _)) = &self.selection {
+                    cx.write_to_clipboard(ClipboardItem::new_string(text.clone()));
+                    self.status = "Copied selection".into();
+                }
+            }
+            _ => {
+                if let Some(id) = self.state.active() {
+                    let t = self.state.tab(id);
+                    let page = t.pos.page;
+                    match (ctrl, key) {
+                        (true, "tab") => {
+                            let n = self.state.tabs.len();
+                            let i = self.state.tabs.iter().position(|x| x.id == id).unwrap();
+                            self.state.select(
+                                self.state.tabs[(i + if shift { n - 1 } else { 1 }) % n].id,
+                            );
+                        }
+                        (true, "w") => self.close_tabs(vec![id], None, w),
+                        (true, "s") => self.save(vec![t.path.clone()]),
+                        (true, "g") => self.input = Some((Input::Page, String::new())),
+                        (true, "f") => self.input = Some((Input::Find, String::new())),
+                        (_, "f3") => self.find(id, true),
+                        (true, "=" | "+") => self.zoom(id, 1.15),
+                        (true, "-") => self.zoom(id, 1. / 1.15),
+                        (true, "0") => {
+                            self.state.tab_mut(id).pos.zoom = 1.;
+                            self.state.tab_mut(id).pos.fit_page = false;
+                        }
+                        (_, "pagedown" | "right" | "space") => self.jump(id, page + 1),
+                        (_, "pageup" | "left") => self.jump(id, page.saturating_sub(1)),
+                        (_, "down") => self.scroll(id, 64., 0.),
+                        (_, "up") => self.scroll(id, -64., 0.),
+                        (_, "home") => self.jump(id, 0),
+                        (_, "end") => self.jump(id, usize::MAX),
+                        _ => return,
+                    }
+                }
+            }
+        }
+        self.sync(cx);
+    }
+}
+
+fn main() {
+    let (state, store) = match Store::open() {
+        Ok(Some(v)) => v,
+        Ok(None) => return,
+        Err(e) => {
+            rfd::MessageDialog::new()
+                .set_title("Cannot load workspace")
+                .set_description(format!("{e:#}"))
+                .show();
+            return;
+        }
+    };
+    gpui_platform::application()
+        .with_assets(icons::Icons)
+        .run(move |cx| {
+            cx.on_window_closed(|cx, _| {
+                if cx.windows().is_empty() {
+                    cx.quit()
+                }
+            })
+            .detach();
+            let bounds = Bounds::centered(None, size(px(1210.), px(810.)), cx);
+            cx.open_window(
+                WindowOptions {
+                    window_bounds: Some(WindowBounds::Windowed(bounds)),
+                    window_min_size: Some(size(px(790.), px(510.))),
+                    ..Default::default()
+                },
+                move |w, cx| {
+                    w.set_window_title("Sidebar PDF");
+                    cx.new(|cx| Reader::new(state, store, w, cx))
+                },
+            )
+            .detach_and_log_err(cx);
+            cx.activate(true);
+        });
+}

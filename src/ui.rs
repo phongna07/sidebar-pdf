@@ -10,7 +10,41 @@ fn col() -> Div {
 fn space() -> Div {
     div().flex_1()
 }
+/// Floats `content` above everything else, hanging below the right edge of the
+/// relatively positioned element this is added to, and flips it up when it would
+/// run off the bottom of the window.
+fn drop_down(content: impl IntoElement) -> Div {
+    hang(div().right_0(), Anchor::TopRight, content)
+}
+/// Like [`drop_down`], but lined up with the element's left edge.
+fn drop_down_left(content: impl IntoElement) -> Div {
+    hang(div().left_0(), Anchor::TopLeft, content)
+}
+fn hang(host: Div, anchor: Anchor, content: impl IntoElement) -> Div {
+    host.absolute().top(relative(1.)).child(
+        deferred(
+            anchored()
+                .anchor(anchor)
+                .offset(point(px(0.), px(4.)))
+                .child(content),
+        )
+        .with_priority(1),
+    )
+}
 impl Palette {
+    /// The floating panel that menus and popup inputs are drawn on.
+    fn menu(&self) -> Stateful<Div> {
+        col()
+            .id("menu")
+            .occlude()
+            .min_w(px(200.))
+            .p_1()
+            .bg(rgb(self.surface))
+            .border_1()
+            .border_color(rgb(self.edge))
+            .rounded_lg()
+            .shadow_lg()
+    }
     fn rule(&self) -> Div {
         div().mx_1().h(px(19.)).w(px(1.)).bg(rgb(self.edge))
     }
@@ -172,8 +206,9 @@ impl Reader {
             }))
             .on_mouse_down(
                 MouseButton::Right,
-                cx.listener(move |s, _, _, cx| {
+                cx.listener(move |s, e: &MouseDownEvent, _, cx| {
                     s.menu = Some(id);
+                    s.menu_at = Some(e.position);
                     cx.notify()
                 }),
             )
@@ -214,14 +249,25 @@ impl Reader {
             }));
         if active || selected {
             r = r.child(
-                self.button(
-                    "more",
-                    "Tab actions",
-                    self.menu == Some(id),
-                    cx,
-                    move |s, _| s.menu = (s.menu != Some(id)).then_some(id),
-                )
-                .size(px(22.)),
+                div()
+                    .relative()
+                    .flex_none()
+                    .child(
+                        self.button(
+                            "more",
+                            "Tab actions",
+                            self.menu == Some(id),
+                            cx,
+                            move |s, _| {
+                                s.menu = (s.menu != Some(id)).then_some(id);
+                                s.menu_at = None;
+                            },
+                        )
+                        .size(px(22.)),
+                    )
+                    .when(self.menu == Some(id) && self.menu_at.is_none(), |d| {
+                        d.child(drop_down(self.tab_menu(id, cx)))
+                    }),
             );
         }
         r = r.child(
@@ -230,71 +276,214 @@ impl Reader {
             })
             .size(px(22.)),
         );
-        col().flex_none().child(r).when(self.menu == Some(id), |d| {
-            d.child(
-                col()
-                    .ml_2()
-                    .p_1()
-                    .bg(rgb(palette.surface))
-                    .rounded_md()
-                    .shadow_sm()
-                    .child(
-                        palette
-                            .action("beside", "Open beside")
+        col().flex_none().child(r)
+    }
+    /// The actions for a tab, or for the whole selection when the tab is part of it.
+    fn tab_menu(&self, id: Id, cx: &mut Context<Self>) -> Stateful<Div> {
+        let palette = self.palette;
+        let pinned = self.state.tab(id).pinned;
+        palette
+            .menu()
+            .child(
+                palette
+                    .action("beside", "Open beside")
+                    .on_click(cx.listener(move |s, _, _, cx| {
+                        s.state.beside(id);
+                        s.menu = None;
+                        s.sync(cx)
+                    })),
+            )
+            .child(
+                palette
+                    .action("pin-item", if pinned { "Unpin" } else { "Pin to top" })
+                    .on_click(cx.listener(move |s, _, _, cx| {
+                        for i in s.targets(id) {
+                            s.state.tab_mut(i).pinned = !pinned;
+                        }
+                        s.menu = None;
+                        s.sync(cx)
+                    })),
+            )
+            .child(
+                palette
+                    .action("group-new", "Move to new group…")
+                    .on_click(cx.listener(move |s, _, _, cx| {
+                        s.selected = s.targets(id);
+                        s.menu = None;
+                        s.input = Some((Input::Group(None), String::new()));
+                        cx.notify()
+                    })),
+            )
+            .children(self.state.groups.iter().map(|g| {
+                let gid = g.id;
+                palette
+                    .action(("move", gid), format!("Move to {}", g.name))
+                    .on_click(cx.listener(move |s, _, _, cx| {
+                        s.state.move_tabs(&s.targets(id), Some(gid), None, false);
+                        s.menu = None;
+                        s.sync(cx);
+                    }))
+            }))
+            .child(
+                palette
+                    .action("ungroup", "Move out of group")
+                    .on_click(cx.listener(move |s, _, _, cx| {
+                        s.state.move_tabs(&s.targets(id), None, None, false);
+                        s.menu = None;
+                        s.sync(cx)
+                    })),
+            )
+            .child(
+                palette
+                    .action("close-selected", "Close selected")
+                    .on_click(cx.listener(move |s, _, w, cx| {
+                        s.menu = None;
+                        s.close_tabs(s.targets(id), None, w);
+                        s.sync(cx)
+                    })),
+            )
+    }
+    /// The actions for a tab group.
+    fn group_menu(&self, gid: Id, cx: &mut Context<Self>) -> Stateful<Div> {
+        let palette = self.palette;
+        let current = self
+            .state
+            .groups
+            .iter()
+            .find(|g| g.id == gid)
+            .map(|g| g.color);
+        let n = palette.groups.len();
+        palette
+            .menu()
+            .child(
+                palette
+                    .action("rename", "Rename")
+                    .on_click(cx.listener(move |s, _, _, cx| {
+                        s.input = Some((Input::Group(Some(gid)), String::new()));
+                        s.menu = None;
+                        cx.notify()
+                    })),
+            )
+            .child(
+                row()
+                    .h(px(31.))
+                    .px_2()
+                    .gap_1()
+                    .child(div().flex_1().child("Color"))
+                    // Groups draw color `i` with the palette entry two along.
+                    .children((0..n).map(|i| {
+                        row()
+                            .id(("group-color", i))
+                            .size(px(22.))
+                            .justify_center()
+                            .rounded_full()
+                            .cursor_pointer()
+                            .when(current == Some(i), |d| {
+                                d.border_2().border_color(rgb(palette.accent))
+                            })
+                            .when(current != Some(i), |d| {
+                                d.hover(|d| d.bg(rgb(palette.hover)))
+                            })
+                            .child(
+                                div()
+                                    .size(px(14.))
+                                    .rounded_full()
+                                    .bg(rgb(palette.groups[(i + 2) % n])),
+                            )
                             .on_click(cx.listener(move |s, _, _, cx| {
-                                s.state.beside(id);
-                                s.menu = None;
-                                s.sync(cx)
-                            })),
-                    )
-                    .child(
-                        palette
-                            .action("pin-item", if pinned { "Unpin" } else { "Pin to top" })
-                            .on_click(cx.listener(move |s, _, _, cx| {
-                                for i in s.targets(id) {
-                                    s.state.tab_mut(i).pinned = !pinned;
+                                if let Some(g) = s.state.groups.iter_mut().find(|g| g.id == gid) {
+                                    g.color = i;
                                 }
                                 s.menu = None;
                                 s.sync(cx)
-                            })),
-                    )
-                    .child(
-                        palette
-                            .action("group-new", "Move to new group…")
-                            .on_click(cx.listener(move |s, _, _, cx| {
-                                s.selected = s.targets(id);
-                                s.menu = None;
-                                s.input = Some((Input::Group(None), String::new()));
-                                cx.notify()
-                            })),
-                    )
-                    .children(self.state.groups.iter().map(|g| {
-                        let gid = g.id;
-                        palette
-                            .action(("move", gid), format!("Move to {}", g.name))
-                            .on_click(cx.listener(move |s, _, _, cx| {
-                                s.state.move_tabs(&s.targets(id), Some(gid), None, false);
-                                s.menu = None;
-                                s.sync(cx);
                             }))
-                    }))
-                    .child(
-                        palette
-                            .action("ungroup", "Move out of group")
-                            .on_click(cx.listener(move |s, _, _, cx| {
-                                s.state.move_tabs(&s.targets(id), None, None, false);
-                                s.menu = None;
-                                s.sync(cx)
-                            })),
-                    )
-                    .child(palette.action("close-selected", "Close selected").on_click(
-                        cx.listener(move |s, _, w, cx| {
-                            s.close_tabs(s.targets(id), None, w);
-                            s.sync(cx)
-                        }),
-                    )),
+                    })),
             )
-        })
+            .child(palette.action("dissolve", "Ungroup").on_click(cx.listener(
+                move |s, _, _, cx| {
+                    for t in &mut s.state.tabs {
+                        if t.group == Some(gid) {
+                            t.group = None;
+                        }
+                    }
+                    s.state.groups.retain(|g| g.id != gid);
+                    s.menu = None;
+                    s.sync(cx)
+                },
+            )))
+            .child(
+                palette
+                    .action("remove-group", "Close group")
+                    .on_click(cx.listener(move |s, _, w, cx| {
+                        let ids = s
+                            .state
+                            .tabs
+                            .iter()
+                            .filter(|t| !t.pinned && t.group == Some(gid))
+                            .map(|t| t.id)
+                            .collect();
+                        s.menu = None;
+                        s.close_tabs(ids, Some(gid), w);
+                        s.sync(cx)
+                    })),
+            )
+    }
+    /// Whether the open input floats under the button that opened it rather than
+    /// filling a bar above the document.
+    pub fn input_floats(&self) -> bool {
+        match &self.input {
+            Some((Input::Find | Input::Page, _)) => self.state.active().is_some(),
+            Some((Input::Group(_), _)) => self.sidebar_open(),
+            Some((Input::Note(..), _)) => self.input_at.is_some(),
+            _ => false,
+        }
+    }
+    /// Whether tab search is typed straight into the sidebar's search field.
+    pub fn searching_inline(&self) -> bool {
+        matches!(self.input, Some((Input::Tabs, _))) && self.sidebar_open()
+    }
+    fn sidebar_open(&self) -> bool {
+        !self.state.collapsed || self.peek
+    }
+    /// Whether anything floats over the window that a click elsewhere should close.
+    pub fn popup_open(&self) -> bool {
+        self.menu.is_some() || self.stroke_menu || self.input_floats()
+    }
+    /// The open input as a popup panel, for [`Reader::input_floats`].
+    fn input_popup(&self, cx: &mut Context<Self>) -> Stateful<Div> {
+        let palette = self.palette;
+        let (input, text) = self.input.as_ref().unwrap();
+        palette
+            .menu()
+            .w(px(300.))
+            .p_3()
+            .gap_2()
+            .child(palette.label(input.title()))
+            .child(
+                row().gap_1().child(self.input_field(text)).child(
+                    palette
+                        .action("confirm", "Enter ↵")
+                        .text_color(rgb(palette.accent))
+                        .on_click(cx.listener(|s, _, _, cx| {
+                            s.submit();
+                            s.sync(cx)
+                        })),
+                ),
+            )
+    }
+    fn input_field(&self, text: &str) -> Div {
+        let palette = self.palette;
+        div()
+            .flex_1()
+            .min_w_0()
+            .truncate()
+            .px_2()
+            .py_1()
+            .bg(rgb(palette.surface))
+            .rounded_md()
+            .border_1()
+            .border_color(rgb(palette.accent))
+            .child(format!("{text}│"))
     }
     fn sidebar(&self, cx: &mut Context<Self>) -> Div {
         let palette = self.palette;
@@ -387,37 +576,76 @@ impl Reader {
                         .child(settings),
                 );
         }
-        side = side
-            .pt_1()
-            .child(open)
-            .child(
-                row()
-                    .mx_3()
-                    .mb_2()
-                    .gap_1()
-                    .child(
-                        row()
-                            .id("search-tabs")
-                            .flex_1()
-                            .cursor_pointer()
-                            .h(px(32.))
-                            .gap_2()
-                            .px_2()
-                            .rounded_md()
-                            .bg(rgb(palette.surface))
-                            .border_1()
-                            .border_color(rgb(palette.edge))
-                            .child(icon("search", palette.muted, 15.))
-                            .child(div().text_color(rgb(palette.muted)).child("Search tabs"))
-                            .on_click(cx.listener(|s, _, _, cx| {
+        side = side.pt_1().child(open).child(
+            row()
+                .mx_3()
+                .mb_2()
+                .gap_1()
+                .child(
+                    row()
+                        .id("search-tabs")
+                        .flex_1()
+                        .cursor_pointer()
+                        .h(px(32.))
+                        .gap_2()
+                        .px_2()
+                        .rounded_md()
+                        .bg(rgb(palette.surface))
+                        .border_1()
+                        .map(|d| match &self.input {
+                            Some((Input::Tabs, q)) if self.searching_inline() => d
+                                .border_color(rgb(palette.accent))
+                                .child(icon("search", palette.accent, 15.))
+                                .child(div().flex_1().min_w_0().truncate().child(format!("{q}│")))
+                                .child(
+                                    self.button(
+                                        "close",
+                                        "Clear search • Esc",
+                                        false,
+                                        cx,
+                                        |s, _| s.input = None,
+                                    )
+                                    .size(px(22.)),
+                                )
+                                .pr_1(),
+                            _ => d
+                                .border_color(rgb(palette.edge))
+                                .child(icon("search", palette.muted, 15.))
+                                .child(div().text_color(rgb(palette.muted)).child("Search tabs")),
+                        })
+                        .on_click(cx.listener(|s, _, _, cx| {
+                            if !matches!(s.input, Some((Input::Tabs, _))) {
+                                s.menu = None;
                                 s.input = Some((Input::Tabs, String::new()));
-                                cx.notify()
-                            })),
-                    )
-                    .child(self.button("group", "New group", false, cx, |s, _| {
-                        s.input = Some((Input::Group(None), String::new()))
-                    })),
-            );
+                            }
+                            cx.notify()
+                        })),
+                )
+                .child(
+                    div()
+                        .relative()
+                        .flex_none()
+                        .child(self.button(
+                            "group",
+                            "New group",
+                            matches!(self.input, Some((Input::Group(None), _))),
+                            cx,
+                            |s, _| {
+                                s.menu = None;
+                                s.input = if matches!(s.input, Some((Input::Group(None), _))) {
+                                    None
+                                } else {
+                                    Some((Input::Group(None), String::new()))
+                                }
+                            },
+                        ))
+                        .when(
+                            self.input_floats()
+                                && matches!(self.input, Some((Input::Group(None), _))),
+                            |d| d.child(drop_down(self.input_popup(cx))),
+                        ),
+                ),
+        );
         let ids = self.filtered();
         let mut list = col()
             .id("tabs")
@@ -477,13 +705,37 @@ impl Reader {
                         .child(title),
                 )
                 .child(palette.label(tabs.len().to_string()))
-                .child(self.button(
-                    "more",
-                    "Manage group",
-                    self.menu == Some(gid),
-                    cx,
-                    move |s, _| s.menu = (s.menu != Some(gid)).then_some(gid),
-                ))
+                .child(
+                    div()
+                        .relative()
+                        .flex_none()
+                        .child(self.button(
+                            "more",
+                            "Manage group",
+                            self.menu == Some(gid),
+                            cx,
+                            move |s, _| {
+                                s.menu = (s.menu != Some(gid)).then_some(gid);
+                                s.menu_at = None;
+                            },
+                        ))
+                        .when(self.menu == Some(gid) && self.menu_at.is_none(), |d| {
+                            d.child(drop_down(self.group_menu(gid, cx)))
+                        })
+                        .when(
+                            self.input_floats()
+                                && matches!(self.input, Some((Input::Group(Some(g)), _)) if g == gid),
+                            |d| d.child(drop_down(self.input_popup(cx))),
+                        ),
+                )
+                .on_mouse_down(
+                    MouseButton::Right,
+                    cx.listener(move |s, e: &MouseDownEvent, _, cx| {
+                        s.menu = Some(gid);
+                        s.menu_at = Some(e.position);
+                        cx.notify()
+                    }),
+                )
                 .on_click(cx.listener(move |s, _, _, cx| {
                     if let Some(g) = s.state.groups.iter_mut().find(|g| g.id == gid) {
                         g.collapsed = !g.collapsed;
@@ -509,58 +761,6 @@ impl Reader {
                     s.sync(cx)
                 }));
             list = list.child(header);
-            if self.menu == Some(gid) {
-                list = list.child(
-                    col()
-                        .flex_none()
-                        .bg(rgb(palette.surface))
-                        .rounded_md()
-                        .p_1()
-                        .child(palette.action("rename", "Rename").on_click(cx.listener(
-                            move |s, _, _, cx| {
-                                s.input = Some((Input::Group(Some(gid)), String::new()));
-                                s.menu = None;
-                                cx.notify()
-                            },
-                        )))
-                        .child(
-                            palette
-                                .action("color", "Change color")
-                                .on_click(cx.listener(move |s, _, _, cx| {
-                                    if let Some(g) = s.state.groups.iter_mut().find(|g| g.id == gid)
-                                    {
-                                        g.color = (g.color + 1) % palette.groups.len();
-                                    }
-                                    s.sync(cx)
-                                })),
-                        )
-                        .child(palette.action("dissolve", "Ungroup").on_click(cx.listener(
-                            move |s, _, _, cx| {
-                                for t in &mut s.state.tabs {
-                                    if t.group == Some(gid) {
-                                        t.group = None;
-                                    }
-                                }
-                                s.state.groups.retain(|g| g.id != gid);
-                                s.menu = None;
-                                s.sync(cx)
-                            },
-                        )))
-                        .child(palette.action("remove-group", "Close group").on_click(
-                            cx.listener(move |s, _, w, cx| {
-                                let ids = s
-                                    .state
-                                    .tabs
-                                    .iter()
-                                    .filter(|t| !t.pinned && t.group == Some(gid))
-                                    .map(|t| t.id)
-                                    .collect();
-                                s.close_tabs(ids, Some(gid), w);
-                                s.sync(cx)
-                            }),
-                        )),
-                );
-            }
             if !g.collapsed || matches!(self.input, Some((Input::Tabs, _))) {
                 list = list.child(
                     col()
@@ -753,14 +953,27 @@ impl Reader {
             .child(self.button("up", "Previous page", false, cx, move |s, _| {
                 s.jump(id, page.saturating_sub(1))
             }))
-            .child(
-                palette
-                    .action("jump", format!("{}  /  {count}", page + 1))
-                    .on_click(cx.listener(|s, _, _, cx| {
-                        s.input = Some((Input::Page, String::new()));
-                        cx.notify()
-                    })),
-            )
+            .child({
+                let jumping = matches!(self.input, Some((Input::Page, _)));
+                div()
+                    .relative()
+                    .flex_none()
+                    .child(
+                        palette
+                            .action("jump", format!("{}  /  {count}", page + 1))
+                            .when(jumping, |d| {
+                                d.bg(rgb(palette.selected)).text_color(rgb(palette.accent))
+                            })
+                            .on_click(cx.listener(move |s, _, _, cx| {
+                                s.menu = None;
+                                s.input = (!jumping).then(|| (Input::Page, String::new()));
+                                cx.notify()
+                            })),
+                    )
+                    .when(jumping && self.input_floats(), |d| {
+                        d.child(drop_down_left(self.input_popup(cx).w(px(240.))))
+                    })
+            })
             .child(self.button("down", "Next page", false, cx, move |s, _| {
                 s.jump(id, page + 1)
             }))
@@ -810,11 +1023,25 @@ impl Reader {
                 }),
             )
             .child(space())
-            .child(
-                self.button("search", "Find in PDF • Ctrl+F", false, cx, |s, _| {
-                    s.input = Some((Input::Find, String::new()))
-                }),
-            )
+            .child({
+                let finding = matches!(self.input, Some((Input::Find, _)));
+                div()
+                    .relative()
+                    .flex_none()
+                    .child(self.button(
+                        "search",
+                        "Find in PDF • Ctrl+F",
+                        finding,
+                        cx,
+                        move |s, _| {
+                            s.menu = None;
+                            s.input = (!finding).then(|| (Input::Find, String::new()));
+                        },
+                    ))
+                    .when(finding && self.input_floats(), |d| {
+                        d.child(drop_down(self.input_popup(cx)))
+                    })
+            })
             .child(self.button(
                 "split",
                 "Duplicate view or exit split",
@@ -903,18 +1130,44 @@ impl Reader {
                     })),
             );
         }
-        bar.child(
+        let widths = [1., 2., 4., 6.].map(|w: f32| {
+            let current = self.stroke == w;
             palette
-                .action("weight", format!("{} pt", self.stroke))
-                .on_click(cx.listener(|s, _, _, cx| {
-                    s.stroke = match s.stroke as u8 {
-                        1 => 2.,
-                        2 => 4.,
-                        4 => 6.,
-                        _ => 1.,
-                    };
+                .action(("stroke", w as usize), format!("{w} pt"))
+                .when(current, |d| d.text_color(rgb(palette.accent)))
+                .child(space())
+                .child(div().w(px(36.)).h(px(w)).rounded_full().bg(rgb(if current {
+                    palette.accent
+                } else {
+                    palette.ink
+                })))
+                .on_click(cx.listener(move |s, _, _, cx| {
+                    s.stroke = w;
+                    s.stroke_menu = false;
                     cx.notify()
-                })),
+                }))
+        });
+        bar.child(
+            div()
+                .relative()
+                .flex_none()
+                .child(
+                    palette
+                        .action("weight", format!("{} pt", self.stroke))
+                        .when(self.stroke_menu, |d| {
+                            d.bg(rgb(palette.selected)).text_color(rgb(palette.accent))
+                        })
+                        .child(icon("down", palette.muted, 11.))
+                        .on_click(cx.listener(|s, _, _, cx| {
+                            s.stroke_menu = !s.stroke_menu;
+                            cx.notify()
+                        })),
+                )
+                .when(self.stroke_menu, |d| {
+                    d.child(drop_down_left(
+                        palette.menu().min_w(px(140.)).children(widths),
+                    ))
+                }),
         )
         .child(space())
         .child(self.button("undo", "Undo • Ctrl+Z", false, cx, |s, _| s.undo(false)))
@@ -923,34 +1176,14 @@ impl Reader {
     fn input_bar(&self, cx: &mut Context<Self>) -> Div {
         let palette = self.palette;
         let (input, text) = self.input.as_ref().unwrap();
-        let title = match input {
-            Input::Tabs => "Search tabs",
-            Input::Page => "Go to page",
-            Input::Find => "Find in document",
-            Input::Note(..) => "Sticky note",
-            Input::Group(None) => "New group",
-            Input::Group(Some(_)) => "Rename group",
-        };
         row()
             .flex_none()
             .gap_3()
             .h(px(50.))
             .px_3()
             .bg(rgb(palette.secondary))
-            .child(palette.label(title))
-            .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .truncate()
-                    .px_2()
-                    .py_1()
-                    .bg(rgb(palette.surface))
-                    .rounded_md()
-                    .border_1()
-                    .border_color(rgb(palette.accent))
-                    .child(format!("{text}│")),
-            )
+            .child(palette.label(input.title()))
+            .child(self.input_field(text))
             .child(
                 palette
                     .action("confirm", "Enter ↵")
@@ -1194,9 +1427,31 @@ impl Render for Reader {
                 body = body.child(self.annotations(cx));
             }
         }
-        if self.input.is_some() {
+        if self.input.is_some() && !self.input_floats() && !self.searching_inline() {
             body = body.child(self.input_bar(cx));
         }
+        let popup = self.popup_open();
+        let at_cursor = self.menu.zip(self.menu_at).map(|(id, p)| {
+            let menu = if self.state.tabs.iter().any(|t| t.id == id) {
+                self.tab_menu(id, cx)
+            } else {
+                self.group_menu(id, cx)
+            };
+            deferred(anchored().position(p).child(menu)).with_priority(1)
+        });
+        // A sticky note's text box opens beside the spot that was clicked.
+        let note = match (&self.input, self.input_at) {
+            (Some((Input::Note(..), _)), Some(p)) => Some(
+                deferred(
+                    anchored()
+                        .position(p)
+                        .offset(point(px(12.), px(12.)))
+                        .child(self.input_popup(cx)),
+                )
+                .with_priority(1),
+            ),
+            _ => None,
+        };
         if self.state.panes.is_empty() {
             body = body.child(self.welcome(cx));
         } else {
@@ -1295,11 +1550,44 @@ impl Render for Reader {
                         .shadow_md()
                         .child(self.sidebar(cx))
                         .on_hover(cx.listener(|s, over: &bool, _, cx| {
-                            s.peek = *over;
+                            // An open popup covers the window, so the pointer leaves the
+                            // sidebar without moving; keep it out until the popup closes.
+                            s.peek = *over || s.popup_open();
                             cx.notify()
                         })),
                 )
             })
+            .when(popup, |d| {
+                // Like a context menu, any click outside the popup closes it and does
+                // nothing else.
+                let dismiss = move |s: &mut Self,
+                                    e: &MouseDownEvent,
+                                    _: &mut Window,
+                                    cx: &mut Context<Self>| {
+                    s.menu = None;
+                    s.menu_at = None;
+                    s.stroke_menu = false;
+                    if s.input_floats() {
+                        s.input = None;
+                    }
+                    if f32::from(e.position.x) > s.state.width {
+                        s.peek = false;
+                    }
+                    cx.notify()
+                };
+                d.child(
+                    div()
+                        .id("dismiss")
+                        .occlude()
+                        .absolute()
+                        .inset_0()
+                        .on_mouse_down(MouseButton::Left, cx.listener(dismiss))
+                        .on_mouse_down(MouseButton::Right, cx.listener(dismiss))
+                        .on_mouse_down(MouseButton::Middle, cx.listener(dismiss)),
+                )
+            })
+            .children(at_cursor)
+            .children(note)
             .when(self.settings, |d| d.child(self.settings_dialog(cx)))
             .when(self.close.is_some(), |d| d.child(self.confirm(cx)))
             .on_drop(cx.listener(|s, paths: &ExternalPaths, _, cx| {

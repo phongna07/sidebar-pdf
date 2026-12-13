@@ -438,7 +438,10 @@ impl Reader {
                     });
                 }
             }
-            Tool::Note => self.input = Some((Input::Note(id, mark), String::new())),
+            Tool::Note => {
+                self.input = Some((Input::Note(id, mark), String::new()));
+                self.input_at = Some(pt);
+            }
             _ => {
                 if self.tool == Tool::Select {
                     if let Some(i) = hit {

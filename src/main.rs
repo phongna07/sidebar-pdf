@@ -29,6 +29,18 @@ enum Input {
     Find,
     Note(Id, Mark),
 }
+impl Input {
+    fn title(&self) -> &'static str {
+        match self {
+            Input::Tabs => "Search tabs",
+            Input::Page => "Go to page",
+            Input::Find => "Find in document",
+            Input::Note(..) => "Sticky note",
+            Input::Group(None) => "New group",
+            Input::Group(Some(_)) => "Rename group",
+        }
+    }
+}
 enum Close {
     Tabs(Vec<Id>, Option<Id>),
     Quit,
@@ -56,6 +68,11 @@ struct Reader {
     input: Option<(Input, String)>,
     selected: Vec<Id>,
     menu: Option<Id>,
+    /// Where the open menu was summoned by a right click; `None` attaches it to its button.
+    menu_at: Option<Point<Pixels>>,
+    /// Where a sticky note was placed, for its text box to open beside it.
+    input_at: Option<Point<Pixels>>,
+    stroke_menu: bool,
     resize: Option<bool>,
     peek: bool,
     close: Option<Close>,
@@ -149,6 +166,9 @@ impl Reader {
             input: None,
             selected: vec![],
             menu: None,
+            menu_at: None,
+            input_at: None,
+            stroke_menu: false,
             resize: None,
             peek: false,
             close: None,
@@ -630,6 +650,7 @@ impl Reader {
             (_, "escape") => {
                 self.drawing = None;
                 self.menu = None;
+                self.stroke_menu = false;
                 self.selected.clear();
                 self.status.clear();
                 self.selection = None;

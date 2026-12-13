@@ -433,7 +433,7 @@ impl Reader {
                     return;
                 }
                 for t in self.state.tabs.iter_mut().filter(|t| t.path == k.path) {
-                    t.pos.page = t.pos.page.min(count - 1);
+                    t.pos.page = t.pos.row_start(t.pos.page.min(count - 1));
                 }
                 if self
                     .state
@@ -464,10 +464,15 @@ impl Reader {
                     );
                     self.order.push_back(k);
                 }
+                // Never evict a page that is on screen (or just below it) in either pane.
                 let visible = self
                     .state
                     .visible()
-                    .map(|id| self.key(id, self.state.tab(id).pos.page))
+                    .flat_map(|id| {
+                        let page = self.state.tab(id).pos.page;
+                        (page..page + self.ahead(id)).map(move |n| (id, n))
+                    })
+                    .map(|(id, n)| self.key(id, n))
                     .collect::<Vec<_>>();
                 while self
                     .cache
@@ -585,9 +590,23 @@ impl Reader {
     fn jump(&mut self, id: Id, n: usize) {
         let t = self.state.tab_mut(id);
         if let Some((count, _)) = self.info.get(&t.path) {
-            t.pos.page = n.min(count - 1);
+            t.pos.page = t.pos.row_start(n.min(count - 1));
             t.pos.offset = 0.;
         }
+    }
+    /// Switches between one page per row and two pages side by side, keeping the page in
+    /// view.
+    fn toggle_spread(&mut self, id: Id) {
+        let p = &mut self.state.tab_mut(id).pos;
+        p.spread = !p.spread;
+        p.page = p.row_start(p.page);
+        p.pan = 0.;
+        self.status = if p.spread {
+            "Two pages side by side"
+        } else {
+            "Single page"
+        }
+        .into();
     }
     /// Opens the find box with the last search's text selected.
     fn open_find(&mut self) {
@@ -783,7 +802,7 @@ impl Reader {
             _ => {
                 if let Some(id) = self.state.active() {
                     let t = self.state.tab(id);
-                    let page = t.pos.page;
+                    let (page, step) = (t.pos.page, t.pos.step());
                     match (ctrl, key) {
                         (true, "tab") => {
                             let n = self.state.tabs.len();
@@ -803,8 +822,9 @@ impl Reader {
                             self.state.tab_mut(id).pos.zoom = 1.;
                             self.state.tab_mut(id).pos.fit_page = false;
                         }
-                        (_, "pagedown" | "right" | "space") => self.jump(id, page + 1),
-                        (_, "pageup" | "left") => self.jump(id, page.saturating_sub(1)),
+                        (true, "2") => self.toggle_spread(id),
+                        (_, "pagedown" | "right" | "space") => self.jump(id, page + step),
+                        (_, "pageup" | "left") => self.jump(id, page.saturating_sub(step)),
                         (_, "down") => self.scroll(id, 64., 0.),
                         (_, "up") => self.scroll(id, -64., 0.),
                         (_, "home") => self.jump(id, 0),

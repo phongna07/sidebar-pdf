@@ -95,6 +95,9 @@ pub struct Position {
     pub zoom: f32,
     pub fit_page: bool,
     pub rotation: u8,
+    /// Two pages side by side per row instead of one. `page` then always starts a row.
+    #[serde(default)]
+    pub spread: bool,
 }
 impl Default for Position {
     fn default() -> Self {
@@ -105,7 +108,18 @@ impl Default for Position {
             zoom: 1.,
             fit_page: false,
             rotation: 0,
+            spread: false,
         }
+    }
+}
+impl Position {
+    /// Pages per row.
+    pub fn step(&self) -> usize {
+        if self.spread { 2 } else { 1 }
+    }
+    /// The first page of the row that holds page `n`.
+    pub fn row_start(&self, n: usize) -> usize {
+        n / self.step() * self.step()
     }
 }
 #[derive(Clone, Serialize, Deserialize)]

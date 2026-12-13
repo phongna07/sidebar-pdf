@@ -1002,12 +1002,14 @@ impl Reader {
     fn toolbar(&self, id: Id, cx: &mut Context<Self>) -> Div {
         let palette = self.palette;
         let tab = self.state.tab(id);
-        let page = tab.pos.page;
-        let count = self
-            .info
-            .get(&tab.path)
-            .map(|m| m.0.to_string())
-            .unwrap_or("–".into());
+        let (page, step, spread) = (tab.pos.page, tab.pos.step(), tab.pos.spread);
+        let total = self.info.get(&tab.path).map(|m| m.0);
+        let count = total.map_or("–".into(), |n| n.to_string());
+        // A spread shows "3–4"; a lone last page shows just its number.
+        let shown = match total {
+            Some(n) if spread && page + 1 < n => format!("{}–{}", page + 1, page + 2),
+            _ => (page + 1).to_string(),
+        };
         let split = self.state.panes.len() == 2;
         row()
             .h(px(52.))
@@ -1018,7 +1020,7 @@ impl Reader {
             .border_color(rgb(palette.edge))
             .bg(rgb(palette.surface))
             .child(self.button("up", "Previous page", false, cx, move |s, _| {
-                s.jump(id, page.saturating_sub(1))
+                s.jump(id, page.saturating_sub(step))
             }))
             .child({
                 let jumping = matches!(self.input, Some((Input::Page, _)));
@@ -1027,7 +1029,7 @@ impl Reader {
                     .flex_none()
                     .child(
                         palette
-                            .action("jump", format!("{}  /  {count}", page + 1))
+                            .action("jump", format!("{shown}  /  {count}"))
                             .when(jumping, |d| {
                                 d.bg(rgb(palette.selected)).text_color(rgb(palette.accent))
                             })
@@ -1043,7 +1045,7 @@ impl Reader {
                     })
             })
             .child(self.button("down", "Next page", false, cx, move |s, _| {
-                s.jump(id, page + 1)
+                s.jump(id, page + step)
             }))
             .child(palette.rule())
             .child(self.button("minus", "Zoom out", false, cx, move |s, _| {
@@ -1091,6 +1093,13 @@ impl Reader {
                 }),
             )
             .child(space())
+            .child(self.button(
+                "spread",
+                "Two pages side by side • Ctrl+2",
+                spread,
+                cx,
+                move |s, _| s.toggle_spread(id),
+            ))
             .child({
                 let finding = matches!(self.input, Some((Input::Find, _)));
                 div()

@@ -322,6 +322,19 @@ fn page_shadow() -> [BoxShadow; 2] {
 }
 const MIN_ZOOM: f32 = 0.4;
 
+/// The top row of pages as one sheet: what scrolling, zooming and the scrollbars measure.
+/// In single page mode it is simply the first page.
+fn lead(pages: &[Sheet]) -> Option<Sheet> {
+    let first = pages.first()?;
+    let mut lead = first.clone();
+    for s in &pages[1..] {
+        if s.rect.origin.y == first.rect.origin.y {
+            lead.rect = lead.rect.union(&s.rect);
+        }
+    }
+    Some(lead)
+}
+
 fn fit_width(area: Bounds<Pixels>) -> Pixels {
     (area.size.width - px(36.)).max(px(60.))
 }
@@ -336,7 +349,7 @@ impl Position {
     }
 
     fn pinch(&mut self, event: &PinchEvent, area: Bounds<Pixels>, pages: &[Sheet], count: usize) {
-        let Some(first) = pages.first() else { return };
+        let Some(first) = lead(pages) else { return };
         let factor = 1. + event.delta;
         if !factor.is_finite() || factor <= 0. || factor == 1. {
             return;
@@ -362,7 +375,11 @@ impl Position {
 
         // Keep the document point under the pointer fixed. Page gaps don't scale.
         let mut anchor = event.position - first.rect.origin;
-        for page in pages.iter().skip(1) {
+        let step = self.step();
+        for page in pages
+            .iter()
+            .filter(|p| p.page != first.page && p.page % step == 0)
+        {
             if page.rect.origin.y <= event.position.y {
                 anchor.y -= PAGE_GAP;
             }
@@ -379,16 +396,22 @@ impl Position {
         self.normalize_offset(height, area, count);
     }
 
+    /// Keeps the offset within the top row, moving to the row above or below as needed.
+    /// `height` is one row plus its gap; `count` is the number of pages.
     fn normalize_offset(&mut self, height: Pixels, area: Bounds<Pixels>, count: usize) {
-        if self.offset < 0. && self.page > 0 {
-            self.page -= 1;
+        let step = self.step();
+        let rows = count.div_ceil(step);
+        let mut row = self.page / step;
+        if self.offset < 0. && row > 0 {
+            row -= 1;
             self.offset += 1.;
         }
-        if self.offset >= 1. && self.page + 1 < count {
-            self.page += 1;
+        if self.offset >= 1. && row + 1 < rows {
+            row += 1;
             self.offset -= 1.;
         }
-        let max = if self.page + 1 == count {
+        self.page = row * step;
+        let max = if row + 1 >= rows {
             (1. - (area.size.height - PAGE_GAP) / height).clamp(0., 0.999)
         } else {
             0.999
@@ -436,7 +459,8 @@ impl Bar {
 /// the first visible sheet's size for every page.
 fn bars(pos: &Position, area: Bounds<Pixels>, first: &Sheet, count: usize) -> [Option<Bar>; 2] {
     let page = first.rect.size.height + PAGE_GAP;
-    let total = page * count as f32 + PAGE_GAP;
+    let rows = count.div_ceil(pos.step());
+    let total = page * rows as f32 + PAGE_GAP;
     let wide = first.rect.size.width > area.size.width;
     let tall = total > area.size.height;
     let room = |b: bool| if b { BAR + BAR_INSET } else { px(0.) };
@@ -449,7 +473,7 @@ fn bars(pos: &Position, area: Bounds<Pixels>, first: &Sheet, count: usize) -> [O
         let len = (track.size.height * (area.size.height / total))
             .max(MIN_THUMB)
             .min(track.size.height);
-        let top = page * (pos.page as f32 + pos.offset);
+        let top = page * ((pos.page / pos.step()) as f32 + pos.offset);
         let max = total - area.size.height;
         let frac = (top / max).clamp(0., 1.);
         let thumb = Bounds::new(
@@ -500,10 +524,12 @@ impl Position {
             return;
         }
         let page = first.rect.size.height + PAGE_GAP;
-        let total = page * count as f32 + PAGE_GAP;
+        let rows = count.div_ceil(self.step());
+        let total = page * rows as f32 + PAGE_GAP;
         let top = (total - area.size.height).max(px(0.)) * frac / page;
-        self.page = (top.floor() as usize).min(count.saturating_sub(1));
-        self.offset = top - self.page as f32;
+        let row = (top.floor() as usize).min(rows.saturating_sub(1));
+        self.page = row * self.step();
+        self.offset = top - row as f32;
         self.normalize_offset(page, area, count);
     }
 }
@@ -511,9 +537,9 @@ impl Position {
 impl Reader {
     /// The page that sizes the scrollbars: the first one shown, or while a scrollbar drag
     /// waits on unrendered pages, the one measured when it began.
-    fn measure<'a>(&'a self, id: Id, pages: &'a [Sheet]) -> Option<&'a Sheet> {
-        pages.first().or(match &self.scrollbar {
-            Some((d, _, _, sheet)) if *d == id => Some(sheet),
+    fn measure(&self, id: Id, pages: &[Sheet]) -> Option<Sheet> {
+        lead(pages).or_else(|| match &self.scrollbar {
+            Some((d, _, _, sheet)) if *d == id => Some(sheet.clone()),
             _ => None,
         })
     }
@@ -521,7 +547,7 @@ impl Reader {
     fn bars(&self, id: Id, area: Bounds<Pixels>, pages: &[Sheet]) -> [Option<Bar>; 2] {
         let t = self.state.tab(id);
         match (self.measure(id, pages), self.info.get(&t.path)) {
-            (Some(first), Some(&(count, _))) => bars(&t.pos, area, first, count),
+            (Some(first), Some(&(count, _))) => bars(&t.pos, area, &first, count),
             _ => [None, None],
         }
     }
@@ -531,7 +557,7 @@ impl Reader {
     fn press_bar(&mut self, id: Id, pt: Point<Pixels>) -> bool {
         let area = self.rects[&id].get();
         let pages = self.sheets(id, area);
-        let Some(first) = pages.first() else {
+        let Some(first) = lead(&pages) else {
             return false;
         };
         let Some(bar) = self
@@ -547,7 +573,7 @@ impl Reader {
         } else {
             bar.len(bar.thumb) * 0.5
         };
-        self.scrollbar = Some((id, bar.vertical, grab, first.clone()));
+        self.scrollbar = Some((id, bar.vertical, grab, first));
         self.state.select(id);
         self.drag_bar(pt);
         true
@@ -559,7 +585,7 @@ impl Reader {
         };
         let area = self.rects[&id].get();
         let pages = self.sheets(id, area);
-        let Some(first) = self.measure(id, &pages).cloned() else {
+        let Some(first) = self.measure(id, &pages) else {
             return;
         };
         let Some(bar) = self.bars(id, area, &pages)[usize::from(!vertical)] else {
@@ -584,9 +610,14 @@ impl Reader {
     }
     pub fn schedule(&mut self) {
         let mut wanted = vec![];
-        for delta in 0..3 {
-            for id in self.state.visible() {
+        let ahead: Vec<_> = self.state.visible().map(|id| (id, self.ahead(id))).collect();
+        let most = ahead.iter().map(|a| a.1).max().unwrap_or(0);
+        for delta in 0..most {
+            for &(id, ahead) in &ahead {
                 let t = self.state.tab(id);
+                if delta >= ahead {
+                    continue;
+                }
                 if self.errors.contains_key(&t.path) {
                     continue;
                 }
@@ -605,53 +636,82 @@ impl Reader {
             let _ = self.worker.tx.send(Job::Show(wanted));
         }
     }
+    /// How many pages from the top of pane `id` to render and keep cached: every page on
+    /// screen plus the next row, and at least three rows.
+    pub fn ahead(&self, id: Id) -> usize {
+        let pos = self.state.tab(id).pos;
+        let shown = self
+            .rects
+            .get(&id)
+            .and_then(|r| self.sheets(id, r.get()).last().map(|s| s.page + 1 - pos.page))
+            .unwrap_or(0);
+        let step = pos.step();
+        (shown.div_ceil(step) * step + step).max(3 * step)
+    }
     pub fn sheets(&self, id: Id, area: Bounds<Pixels>) -> Vec<Sheet> {
         let t = self.state.tab(id);
         let pos = t.pos;
         let count = self.info.get(&t.path).map_or(0, |&(count, _)| count);
+        let step = pos.step();
         let mut sheets = vec![];
         let mut y = area.origin.y + PAGE_GAP;
-        for n in pos.page..pos.page + 3 {
-            let key = self.key(id, n);
-            let data = self.cache.get(&key).or_else(|| {
-                self.cache.get(&Key {
-                    width: if key.width == 1440 { 2200 } else { 1440 },
-                    ..key.clone()
-                })
-            });
-            // A page still rendering borrows the shape of the nearest rendered page, so the
-            // pages around it stay in place while it loads.
-            let shape = match data {
-                Some(data) => data.size,
-                None if n < count => match self
-                    .cache
-                    .iter()
-                    .filter(|(k, _)| k.path == key.path && k.rotation == key.rotation)
-                    .min_by_key(|(k, _)| k.page.abs_diff(n))
-                {
-                    Some((_, near)) => near.size,
+        // Lay out rows until the pane is filled; the cap only guards against absurd sizes.
+        'rows: for row in 0..256 {
+            let start = pos.page + row * step;
+            let mut cells = vec![];
+            for n in start..start + step {
+                let key = self.key(id, n);
+                let data = self.cache.get(&key).or_else(|| {
+                    self.cache.get(&Key {
+                        width: if key.width == 1440 { 2200 } else { 1440 },
+                        ..key.clone()
+                    })
+                });
+                // A page still rendering borrows the shape of the nearest rendered page, so
+                // the pages around it stay in place while it loads.
+                let shape = match data {
+                    Some(data) => data.size,
+                    None if n < count => match self
+                        .cache
+                        .iter()
+                        .filter(|(k, _)| k.path == key.path && k.rotation == key.rotation)
+                        .min_by_key(|(k, _)| k.page.abs_diff(n))
+                    {
+                        Some((_, near)) => near.size,
+                        None => break,
+                    },
                     None => break,
-                },
-                None => break,
-            };
-            let ratio = shape[1] / shape[0];
-            let mut w = fit_width(area) * pos.zoom;
-            if pos.fit_page {
-                w = w.min((area.size.height - PAGE_GAP * 2.).max(px(60.)) / ratio);
+                };
+                cells.push((n, shape[1] / shape[0], data.cloned()));
             }
-            let h = w * ratio;
-            if n == pos.page {
+            if cells.is_empty() {
+                break 'rows;
+            }
+            // Pages in a row share one width; the row fits the pane's width (or height).
+            let gaps = PAGE_GAP * (step - 1) as f32;
+            let tallest = cells.iter().map(|c| c.1).fold(0., f32::max);
+            let mut w = ((fit_width(area) * pos.zoom - gaps) / step as f32).max(px(30.));
+            if pos.fit_page {
+                w = w.min((area.size.height - PAGE_GAP * 2.).max(px(60.)) / tallest);
+            }
+            let h = w * tallest;
+            if row == 0 {
                 y -= (h + PAGE_GAP) * pos.offset;
             }
-            let x = area.origin.x + (area.size.width - w) * 0.5
-                - (w - area.size.width).max(px(0.)) * pos.pan;
-            let rect = Bounds::new(point(x, y), size(w, h));
-            sheets.push(Sheet {
-                page: n,
-                rect,
-                rotation: pos.rotation,
-                raster: data.cloned(),
-            });
+            let row_w = w * step as f32 + gaps;
+            let x = area.origin.x + (area.size.width - row_w) * 0.5
+                - (row_w - area.size.width).max(px(0.)) * pos.pan;
+            for (i, (n, ratio, raster)) in cells.into_iter().enumerate() {
+                sheets.push(Sheet {
+                    page: n,
+                    rect: Bounds::new(
+                        point(x + (w + PAGE_GAP) * i as f32, y),
+                        size(w, w * ratio),
+                    ),
+                    rotation: pos.rotation,
+                    raster,
+                });
+            }
             y += h + PAGE_GAP;
             if y >= area.bottom() {
                 break;
@@ -677,27 +737,30 @@ impl Reader {
             return;
         };
         let pos = &mut t.pos;
-        pos.page = hit.page.min(count - 1);
+        pos.page = pos.row_start(hit.page.min(count - 1));
         pos.offset = 0.;
-        let (Some(area), Some(first)) = (area, pages.first()) else {
+        let (Some(area), Some(first), Some(lead)) = (area, pages.first(), lead(&pages)) else {
             return;
         };
         // Pages share the first shown page's size, as the scrollbars assume too.
-        let size = first.rect.size;
+        let (page, row) = (first.rect.size, lead.rect.size);
         let [a, b] = [hit.a, hit.b].map(|p| rotate(p, pos.rotation));
-        let y = size.height * a[1].min(b[1]) - area.size.height / 3.;
-        pos.offset = y / (size.height + PAGE_GAP);
-        pos.normalize_offset(size.height + PAGE_GAP, area, count);
-        let room = size.width - area.size.width;
+        let y = page.height * a[1].min(b[1]) - area.size.height / 3.;
+        pos.offset = y / (row.height + PAGE_GAP);
+        pos.normalize_offset(row.height + PAGE_GAP, area, count);
+        let room = row.width - area.size.width;
         if room > px(0.) {
-            let x = size.width * (a[0] + b[0]) / 2. - area.size.width / 2.;
+            // The hit's page may be the right-hand one of a spread.
+            let left = (page.width + PAGE_GAP) * (hit.page % pos.step()) as f32;
+            let x = left + page.width * (a[0] + b[0]) / 2. - area.size.width / 2.;
             pos.pan = (x / room).clamp(0., 1.) - 0.5;
         }
     }
     pub fn scroll(&mut self, id: Id, dy: f32, dx: f32) {
         let area = self.rects[&id].get();
-        let sheet = self.sheets(id, area);
-        let Some(first) = sheet.first() else { return };
+        let Some(first) = lead(&self.sheets(id, area)) else {
+            return;
+        };
         let height = first.rect.size.height + PAGE_GAP;
         let width = f32::from(first.rect.size.width - area.size.width);
         let count = self.info[&self.state.tab(id).path].0;
@@ -1261,6 +1324,43 @@ mod tests {
             ..first
         };
         assert_eq!(bars(&Position::default(), area, &small, 2), [None, None]);
+    }
+    #[test]
+    fn spread_scrolls_by_rows_of_two() {
+        let area = Bounds::new(point(px(0.), px(0.)), size(px(600.), px(500.)));
+        let row = px(400.) + super::PAGE_GAP;
+        let mut pos = Position {
+            spread: true,
+            page: 2,
+            offset: 1.2,
+            ..Default::default()
+        };
+        pos.normalize_offset(row, area, 7);
+        assert_eq!(pos.page, 4);
+        pos.offset = -0.5;
+        pos.normalize_offset(row, area, 7);
+        assert_eq!(pos.page, 2);
+        // Seven pages make four rows; the last row starts at page 6.
+        pos.page = 6;
+        pos.offset = 5.;
+        pos.normalize_offset(row, area, 7);
+        assert_eq!(pos.page, 6);
+        assert!(pos.offset < 1.);
+        assert_eq!(pos.row_start(5), 4);
+
+        let first = Sheet {
+            page: 0,
+            rect: Bounds::new(point(px(16.), px(16.)), size(px(560.), px(400.))),
+            rotation: 0,
+            raster: Some(Rc::new(sample_page())),
+        };
+        let [Some(v), None] = bars(&pos, area, &first, 7) else {
+            panic!("only a vertical scrollbar should show");
+        };
+        // At the bottom the last row shows, below most of the row before it.
+        pos.scroll_to(&v, v.track.bottom(), area, &first, 7);
+        assert_eq!(pos.page, 4);
+        assert!(pos.offset > 0.8);
     }
     #[test]
     fn rotation_roundtrip() {

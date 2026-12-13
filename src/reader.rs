@@ -236,6 +236,18 @@ impl Sheet {
 }
 
 const PAGE_GAP: Pixels = px(16.);
+
+/// A soft ambient shadow plus a tighter contact shadow, so pages lift off the canvas.
+fn page_shadow() -> [BoxShadow; 2] {
+    let shadow = |alpha: f32, y: f32, blur: f32| BoxShadow {
+        color: hsla(0., 0., 0., alpha),
+        offset: point(px(0.), px(y)),
+        blur_radius: px(blur),
+        spread_radius: px(0.),
+        inset: false,
+    };
+    [shadow(0.18, 2., 10.), shadow(0.12, 1., 2.)]
+}
 const MIN_ZOOM: f32 = 0.4;
 
 fn fit_width(area: Bounds<Pixels>) -> Pixels {
@@ -836,6 +848,7 @@ impl Reader {
                     window.with_content_mask(Some(ContentMask { bounds }), |window| {
                         for sheet in pages {
                             let r = sheet.rect;
+                            window.paint_drop_shadows(r, Corners::default(), &page_shadow());
                             window.paint_quad(fill(r, white()));
                             let _ = window.paint_image(
                                 r,

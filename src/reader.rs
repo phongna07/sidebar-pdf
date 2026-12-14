@@ -642,14 +642,20 @@ impl Reader {
         self.cache.get(key).or_else(|| {
             self.cache
                 .iter()
-                .filter(|(k, _)| k.path == key.path && k.page == key.page && k.rotation == key.rotation)
+                .filter(|(k, _)| {
+                    k.path == key.path && k.page == key.page && k.rotation == key.rotation
+                })
                 .min_by_key(|(k, _)| k.width.abs_diff(key.width))
                 .map(|(_, v)| v)
         })
     }
     pub fn schedule(&mut self) {
         let mut wanted = vec![];
-        let ahead: Vec<_> = self.state.visible().map(|id| (id, self.ahead(id))).collect();
+        let ahead: Vec<_> = self
+            .state
+            .visible()
+            .map(|id| (id, self.ahead(id)))
+            .collect();
         let most = ahead.iter().map(|a| a.1).max().unwrap_or(0);
         for delta in 0..most {
             for &(id, ahead) in &ahead {
@@ -657,7 +663,7 @@ impl Reader {
                 if delta >= ahead {
                     continue;
                 }
-                if self.errors.contains_key(&t.path) {
+                if self.errors.contains_key(&t.path) || self.reloading.contains(&t.path) {
                     continue;
                 }
                 let n = t.pos.page + delta;
@@ -682,7 +688,11 @@ impl Reader {
         let shown = self
             .rects
             .get(&id)
-            .and_then(|r| self.sheets(id, r.get()).last().map(|s| s.page + 1 - pos.page))
+            .and_then(|r| {
+                self.sheets(id, r.get())
+                    .last()
+                    .map(|s| s.page + 1 - pos.page)
+            })
             .unwrap_or(0);
         let step = pos.step();
         (shown.div_ceil(step) * step + step).max(3 * step)
@@ -1172,10 +1182,8 @@ impl Reader {
                     .items_center()
                     .max_w(px(380.))
                     .child(err.clone())
-                    .child(self.button("history", "Retry", false, cx, move |s, _| {
-                        s.errors.remove(&path);
-                        let _ = s.worker.tx.send(Job::Reload(path.clone()));
-                        s.requested.clear();
+                    .child(self.button("refresh", "Retry", false, cx, move |s, w| {
+                        s.refresh(id, w);
                     })),
             );
         }

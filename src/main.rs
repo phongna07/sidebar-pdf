@@ -12,7 +12,7 @@ use model::{Id, Mark, Pt, Session, Tool};
 use reader::PageImage;
 use std::{
     cell::Cell,
-    collections::{HashMap, VecDeque},
+    collections::{HashMap, HashSet, VecDeque},
     path::PathBuf,
     rc::Rc,
     sync::Arc,
@@ -83,6 +83,7 @@ struct Reader {
     /// Device pixels per logical pixel, so pages render at exactly the size they show.
     scale: f32,
     requested: Vec<Key>,
+    reloading: HashSet<PathBuf>,
     info: HashMap<PathBuf, (usize, String)>,
     errors: HashMap<PathBuf, String>,
     rects: HashMap<Id, Rc<Cell<Bounds<Pixels>>>>,
@@ -199,6 +200,7 @@ impl Reader {
             order: VecDeque::new(),
             scale: window.scale_factor(),
             requested: vec![],
+            reloading: HashSet::new(),
             info: HashMap::new(),
             errors: HashMap::new(),
             rects: HashMap::new(),
@@ -378,9 +380,7 @@ impl Reader {
                 for path in paths {
                     if !self.state.tabs.iter().any(|t| t.path == path) {
                         self.state.drafts.remove(&path);
-                        self.errors.remove(&path);
-                        self.invalidate(&path, window);
-                        let _ = self.worker.tx.send(Job::Reload(path));
+                        self.reload(path, window);
                     }
                 }
                 self.drawing = None;
@@ -392,6 +392,38 @@ impl Reader {
             }
             Some(Close::Quit) if self.flush() => window.remove_window(),
             _ => {}
+        }
+    }
+    fn refresh(&mut self, id: Id, window: &mut Window) {
+        let path = self.state.tab(id).path.clone();
+        if self.saving.contains(&path) {
+            return;
+        }
+        if self
+            .state
+            .drafts
+            .get(&path)
+            .is_some_and(|d| !d.marks.is_empty())
+        {
+            self.status = "Save or discard unsaved annotations before refreshing.".into();
+            return;
+        }
+        // Redo history and selections refer to the old document's pages.
+        self.state.drafts.remove(&path);
+        self.selection = None;
+        self.drawing = None;
+        self.status.clear();
+        self.reload(path, window);
+    }
+    fn reload(&mut self, path: PathBuf, window: &mut Window) {
+        self.errors.remove(&path);
+        self.invalidate(&path, window);
+        // Ignore in-flight renders until the worker has dropped the old document.
+        if self.reloading.insert(path.clone())
+            && self.worker.tx.send(Job::Reload(path.clone())).is_err()
+        {
+            self.reloading.remove(&path);
+            self.errors.insert(path, "PDF worker unavailable".into());
         }
     }
     fn invalidate(&mut self, path: &PathBuf, window: &mut Window) {
@@ -431,8 +463,13 @@ impl Reader {
     }
     fn event(&mut self, event: Event, window: &mut Window, cx: &mut Context<Self>) {
         match event {
+            Event::Invalidated(path) => {
+                self.reloading.remove(&path);
+            }
             Event::Ready(k, count, hash, r) => {
-                if !self.state.tabs.iter().any(|t| t.path == k.path) {
+                if self.reloading.contains(&k.path)
+                    || !self.state.tabs.iter().any(|t| t.path == k.path)
+                {
                     return;
                 }
                 for t in self.state.tabs.iter_mut().filter(|t| t.path == k.path) {
@@ -507,6 +544,9 @@ impl Reader {
                 }
             }
             Event::Error(p, e) => {
+                if self.reloading.contains(&p) {
+                    return;
+                }
                 self.errors.insert(p, e);
             }
             Event::Fatal(e) => self.status = format!("PDF engine unavailable: {e}"),
@@ -828,6 +868,7 @@ impl Reader {
                             );
                         }
                         (true, "w") => self.close_tabs(vec![id], None, w),
+                        (true, "r") => self.refresh(id, w),
                         (true, "s") => self.save(vec![t.path.clone()]),
                         (true, "g") => self.input = Some((Input::Page, field::Field::default())),
                         (true, "f") => self.open_find(),

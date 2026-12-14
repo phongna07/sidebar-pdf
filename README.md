@@ -34,6 +34,7 @@ Open the pencil toolbar. Choose highlight or underline and drag over text. For a
 | Shortcut | Action |
 | --- | --- |
 | Ctrl+O / Ctrl+W | Open files / close focused tab |
+| Ctrl+R | Refresh the focused PDF from disk, keeping your view. Save or discard unsaved annotations first. |
 | Ctrl+Shift+T | Reopen the last closed batch, including groups |
 | Ctrl+Tab / Ctrl+Shift+Tab | Cycle tabs forward / backward |
 | Ctrl+Shift+A / Ctrl+B | Search tabs / toggle sidebar |

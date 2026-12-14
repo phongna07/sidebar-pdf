@@ -20,6 +20,7 @@ pub enum Job {
     Find(PathBuf, usize, String),
 }
 pub enum Event {
+    Invalidated(PathBuf),
     Ready(Key, usize, String, Raster),
     Error(PathBuf, String),
     Saved(PathBuf, Result<String>),
@@ -68,6 +69,10 @@ impl Worker {
                         Job::Reload(path) => {
                             docs.retain(|(p, _)| p != &path);
                             queue.retain(|k| k.path != path);
+                            if find.as_ref().is_some_and(|f: &Scan| f.path == path) {
+                                find = None;
+                            }
+                            let _ = out.send_blocking(Event::Invalidated(path));
                         }
                         Job::Save(path, base, marks) => {
                             let saved = pdf::save(&engine, &path, &base, &marks);
@@ -270,6 +275,37 @@ impl Store {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    #[ignore = "Run separately from pdf::tests::roundtrip because PDFium is process-global"]
+    fn reload_reads_changed_file() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let path = temp.path().join("reload.pdf");
+        let mut bytes = include_bytes!("../tests/reader.pdf").to_vec();
+        fs::write(&path, &bytes)?;
+        let (worker, events) = Worker::start();
+        let render_hash = || -> Result<String> {
+            worker.tx.send(Job::Show(vec![Key {
+                path: path.clone(),
+                page: 0,
+                width: 200,
+                rotation: 0,
+            }]))?;
+            match events.recv_blocking()? {
+                Event::Ready(_, _, hash, _) => Ok(hash),
+                Event::Error(_, e) | Event::Fatal(e) => anyhow::bail!("{e}"),
+                _ => anyhow::bail!("Expected a rendered page"),
+            }
+        };
+        let original = render_hash()?;
+        bytes.extend_from_slice(b"\n% published revision\n");
+        fs::write(&path, &bytes)?;
+        assert_eq!(render_hash()?, original);
+        worker.tx.send(Job::Reload(path.clone()))?;
+        assert!(matches!(events.recv_blocking()?, Event::Invalidated(p) if p == path));
+        assert_eq!(render_hash()?, blake3::hash(&bytes).to_hex().to_string());
+        Ok(())
+    }
+
     #[test]
     fn local_session_and_second_launch() -> Result<()> {
         let temp = tempfile::tempdir()?;

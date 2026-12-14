@@ -1019,6 +1019,13 @@ impl Reader {
             .border_b_1()
             .border_color(rgb(palette.edge))
             .bg(rgb(palette.surface))
+            .child(self.button(
+                "refresh",
+                "Refresh PDF from disk • Ctrl+R",
+                false,
+                cx,
+                move |s, w| s.refresh(id, w),
+            ))
             .child(self.button("up", "Previous page", false, cx, move |s, _| {
                 s.jump(id, page.saturating_sub(step))
             }))

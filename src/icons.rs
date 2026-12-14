@@ -21,11 +21,14 @@ impl AssetSource for Icons {
             "check" => "M5 12l4.5 4.5L19 7",
             "pin" => "M8 3h8M9 3l-1 8-3 4h14l-3-4-1-8M12 15v6",
             "spread" => "M2.5 5h8v14h-8z M13.5 5h8v14h-8z",
-            "split" =>"M3 4h18v16H3z M12 4v16",
+            "split" => "M3 4h18v16H3z M12 4v16",
             "copy" => "M9 8h12v13H9z M5 16H3V3h12v2",
             "minus" => "M5 12h14",
             "fit" => "M3 8V4h4 M17 4h4v4 M21 16v4h-4 M7 20H3v-4 M7 12h10",
             "rotate" => "M20 9a8 8 0 1 0 0 6 M20 3v6h-6",
+            "refresh" => {
+                "M3 10a9 9 0 0 1 15-4l3 3 M21 3v6h-6 M21 14a9 9 0 0 1-15 4l-3-3 M3 21v-6h6"
+            }
             "undo" => "M4 10h11a5 5 0 1 1 0 10h-2 M9 5l-5 5 5 5",
             "redo" => "M20 10H9a5 5 0 1 0 0 10h2 M15 5l5 5-5 5",
             "save" => "M4 3h12l5 5v13H3V3z M8 3v6h7V3 M8 21v-8h8v8",
